@@ -55,6 +55,7 @@ results and README, plus the Hub repos it owns. They read in order but stand alo
 | **08** | <a href="./08-math-environments/"><img src="./08-math-environments/assets/brand/icon-256.png" alt="" width="56" height="56"></a><br>**[Math environments](./08-math-environments/)** | Three ways to grade maths: an exact arithmetic answer, a kernel-checked Lean proof and a rubric-graded olympiad proof; a 2B prover trained 0.22 → 0.41. | ✅ trained |
 | **09** | <a href="./09-retroenv/"><img src="./09-retroenv/assets/brand/icon-256.png" alt="" width="56" height="56"></a><br>**[RetroEnv](./09-retroenv/)**<br><sub>by [Anindyadeep Sannigrahi](https://github.com/Anindyadeep), [Adithya S Kolavi](https://github.com/adithya-s-k) (Hugging Face)</sub> | Plan retrosyntheses back to purchasable molecules, scored step by step against a frozen reaction library, and Qwen3.8-27B trained to do it. | ✅ trained |
 | **10** | <a href="./10-design-world/"><img src="./10-design-world/assets/brand/icon-256.png" alt="" width="56" height="56"></a><br>**[DesignWorld](./10-design-world/)**<br><sub>by [Adithya S Kolavi](https://github.com/adithya-s-k) (Hugging Face)</sub> | Rebuild real graphic designs by computer use in six replica editors and the real Inkscape and Penpot (on Daytona), and Qwen3.6-35B-A3B trained to do it: 4.1 → 35.6 (SFT) → 41.7 (RL), 200-screenshot protocol. | ✅ trained |
+| **11** | **[QORL: Query-Plan Optimization](./11-qorl/)**<br><sub>by [Leonardo Pinheiro](https://github.com/lspinheiro)</sub> | Measured PostgreSQL 16 + pg_hint_plan query-plan search behind OpenEnv MCP, with TRL SFT warm-start and Miles baseline-anchored GRPO on CEB/JOB. | 🚧 wip |
 <!-- END:projects -->
 
 <sub>Generated from each project's `project.yaml` by `tools/build_index.py`. Adding a project means
@@ -227,6 +228,10 @@ Qwen3.6-35B-A3B fully fine-tuned and then trained with GRPO in the replicas goes
 are in the [DesignWorld collection](https://huggingface.co/collections/FineEnvs/designworld-6b0d2eaea75522cac763304d)
 and linked from the [project README](./10-design-world/).
 
+### [11 · QORL](./11-qorl/) &nbsp;<sub>measured PostgreSQL query-plan search over OpenEnv MCP</sub>
+
+**Latency as a verifiable reward.** Given a read-only analytical SQL query, the agent inspects PostgreSQL 16 table metadata, column statistics, and physical plans through six MCP tools, proposes `pg_hint_plan` directives, and verifies real execution time over three alternating candidate–default timing pairs with a ±5% tie band and clipped log-speedup reward. Ships a `< 1 s` `small` Docker Compose fixture for offline CI alongside the full `imdb` (CEB/JOB) profile, TRL SFT warm-start, and Miles baseline-anchored GRPO. Because low-noise wall-clock timing requires a pinned PostgreSQL 16 + `pg_hint_plan` container stack, QORL is deployed locally or on a dedicated CPU host rather than as a hosted Hugging Face Space.
+
 > **More coming.** Each new project is another end-to-end recipe: an environment, a training run, and
 > the artifacts on the Hub. [Proposals and contributions welcome →](./CONTRIBUTING.md)
 
@@ -398,6 +403,7 @@ FineEnvs/
 ├── 08-math-environments/    math environments graded exactly, by Lean, or by a rubric judge
 ├── 09-retroenv/             retrosynthesis graded against a frozen reaction library
 ├── 10-design-world/         rebuild real designs by computer use in replica and real design editors
+├── 11-qorl/                 PostgreSQL 16 + pg_hint_plan query-plan search over OpenEnv MCP
 ├── content/
 │   ├── articles/            long-form sources (Astro → Docker Space)
 │   └── slides/              talk decks (Vite → static Space)

@@ -1,0 +1,25 @@
+# Project manifest. `tools/build_index.py` renders the root README table from it.
+name: qorl
+title: "QORL: Query-Plan Optimization"
+tagline: "Measured PostgreSQL 16 + pg_hint_plan query-plan search behind OpenEnv MCP, with TRL SFT warm-start and Miles baseline-anchored GRPO on CEB/JOB."
+order: 11
+status: wip
+
+authors:
+  - name: Leonardo Pinheiro
+    github: lspinheiro
+
+hub:
+  org: FineEnvs
+  models: []
+  datasets: []
+
+envs:
+  - name: qorl
+    summary: "Multi-turn PostgreSQL query-plan search: inspect schema/stats/plans, test pg_hint_plan candidates via 3-pair timing, commit faster plans or keep default."
+    backend: postgresql-16+pg_hint_plan
+    tools: 6
+    frameworks:
+      openenv:
+        transport: http-mcp
+        verified: true

@@ -1,0 +1,74 @@
+name: QORL
+
+on:
+  pull_request:
+    paths: ['11-qorl/**', '.github/workflows/qorl.yml']
+  push:
+    branches: [main]
+    paths: ['11-qorl/**', '.github/workflows/qorl.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  small-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+
+      - name: Lint and format check (ruff)
+        run: |
+          uvx ruff check 11-qorl/
+          uvx ruff format --check 11-qorl/
+
+      - name: Workspace boundary grep
+        run: |
+          if grep -rnIE --exclude-dir=__pycache__ --exclude-dir=.pytest_cache '(rl_contrib|pixi|repos/|/Users/|/home/)' 11-qorl/; then
+            echo "Forbidden parent-workspace or local-path reference found under 11-qorl/" >&2
+            exit 1
+          fi
+
+      - name: FineEnvs catalog index check
+        run: uv run --with pyyaml python3 tools/build_index.py --check
+
+      - name: Offline core unit tests
+        run: |
+          uv run --project 11-qorl/envs/qorl/openenv --extra dev \
+            pytest 11-qorl/envs/qorl/openenv/tests/test_core_hints_explain_reward.py -q
+
+      - name: Static OpenEnv manifest validation
+        run: |
+          uv run --project 11-qorl/envs/qorl/openenv \
+            openenv validate 11-qorl/envs/qorl/openenv --level static --skip-build
+
+      - name: Start small PostgreSQL + OpenEnv stack
+        run: |
+          docker compose -f 11-qorl/data/docker-compose.small.yml up -d --build
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8003/health > /dev/null; then
+              curl -fsS http://127.0.0.1:8003/metrics
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f 11-qorl/data/docker-compose.small.yml logs
+          exit 1
+
+      - name: OpenEnv small integration tests
+        run: |
+          uv run --project 11-qorl/envs/qorl/openenv --extra dev \
+            pytest 11-qorl/envs/qorl/openenv/tests/test_openenv_integration.py -q
+
+      - name: Scripted rollout smoke check
+        run: |
+          uv run --project 11-qorl/envs/qorl/openenv \
+            python 11-qorl/envs/qorl/openenv/rollout.py --scripted
+
+      - name: Tear down small stack
+        if: always()
+        run: docker compose -f 11-qorl/data/docker-compose.small.yml down -v

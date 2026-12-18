@@ -1,0 +1,41 @@
+# Declarative dataset/environment profiles for QORL (`small`, `imdb`).
+# IMDb archive SHA-256 checksums and expected_row_counts are populated during hydration setup.
+
+profiles:
+  small:
+    db_name: qorl_small
+    pg_image: "postgres:16.8-bookworm@sha256:301bcb60b8a3ee4ab7e147932723e3abd1cef53516ce5210b39fd9fe5e3602ae"
+    pg_hint_plan_tag: REL16_1_6_1
+    shared_buffers: 128MB
+    default_workers: 1
+    timeout_floor_ms: 250
+    timeout_cap_ms: 30000
+    candidate_wall_budget_s: 90
+    lease_wait_cap_s: 60
+    max_candidates: 5
+    max_turns: 15
+    max_mean_fooling_rate: 0.02
+    max_p90_fooling_rate: 0.02
+    expected_row_counts:
+      customers: 2000
+      products: 500
+      orders: 10000
+      line_items: 25000
+    archive_sha256: {}
+
+  imdb:
+    db_name: imdb
+    pg_image: "postgres:16.8-bookworm@sha256:301bcb60b8a3ee4ab7e147932723e3abd1cef53516ce5210b39fd9fe5e3602ae"
+    pg_hint_plan_tag: REL16_1_6_1
+    shared_buffers: 1GB
+    default_workers: 16
+    timeout_floor_ms: 250
+    timeout_cap_ms: 30000
+    candidate_wall_budget_s: 90
+    lease_wait_cap_s: 60
+    max_candidates: 5
+    max_turns: 15
+    max_mean_fooling_rate: 0.02
+    max_p90_fooling_rate: 0.02
+    expected_row_counts: {}
+    archive_sha256: {}

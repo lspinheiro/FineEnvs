@@ -1,0 +1,38 @@
+[
+  {
+    "query_id": "q1_customer_orders",
+    "sql": "SELECT c.region, COUNT(*) AS order_cnt, SUM(o.total_cents) AS revenue_cents FROM customers c JOIN orders o ON c.id = o.customer_id WHERE c.tier = 'platinum' AND o.status = 'completed' GROUP BY c.region",
+    "legal_aliases": ["c", "o"],
+    "description": "Two-way join filtering correlated platinum customers and completed orders."
+  },
+  {
+    "query_id": "q2_order_items_products",
+    "sql": "SELECT p.category, COUNT(*) AS item_cnt, SUM(li.quantity * li.unit_price) AS gross_rev FROM orders o JOIN line_items li ON o.id = li.order_id JOIN products p ON li.product_id = p.id WHERE o.order_year >= 2023 AND p.category = 'electronics' GROUP BY p.category",
+    "legal_aliases": ["li", "o", "p"],
+    "description": "Three-way join over orders, line_items, and electronics products."
+  },
+  {
+    "query_id": "q3_regional_category_revenue",
+    "sql": "SELECT c.region, p.category, SUM(li.quantity * li.unit_price) AS net_rev FROM customers c JOIN orders o ON c.id = o.customer_id JOIN line_items li ON o.id = li.order_id JOIN products p ON li.product_id = p.id WHERE c.region = 'west' AND o.status = 'completed' AND li.discount_pct <= 10 GROUP BY c.region, p.category",
+    "legal_aliases": ["c", "li", "o", "p"],
+    "description": "Four-way join across all fixture tables with regional and discount filters."
+  },
+  {
+    "query_id": "q4_vip_product_affinity",
+    "sql": "SELECT c.tier, p.supplier_region, COUNT(*) AS hits FROM customers c JOIN orders o ON c.id = o.customer_id JOIN line_items li ON o.id = li.order_id JOIN products p ON li.product_id = p.id WHERE c.signup_year >= 2022 AND p.list_price >= 250.00 GROUP BY c.tier, p.supplier_region",
+    "legal_aliases": ["c", "li", "o", "p"],
+    "description": "Four-way join with selective signup year and high list price filters."
+  },
+  {
+    "query_id": "q5_customer_self_region",
+    "sql": "SELECT c1.region, COUNT(*) AS pair_cnt FROM customers c1 JOIN orders o ON c1.id = o.customer_id JOIN customers c2 ON o.region = c2.region WHERE c1.tier = 'gold' AND c2.tier = 'platinum' AND o.order_year = 2024 GROUP BY c1.region",
+    "legal_aliases": ["c1", "c2", "o"],
+    "description": "Self-join exercising distinct aliases (c1, c2) on the same base relation."
+  },
+  {
+    "query_id": "q6_slow_nestloop",
+    "sql": "SELECT COUNT(*) AS row_cnt, SUM(li.quantity * li.unit_price) AS gross_rev FROM orders o JOIN line_items li ON o.id = li.order_id WHERE o.region = 'north' AND li.discount_pct >= 0",
+    "legal_aliases": ["li", "o"],
+    "description": "Deterministic timeout test query: completes in < 10 ms under HashJoin and exceeds 250 ms under NestLoop + SeqScan."
+  }
+]

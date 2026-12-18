@@ -1,0 +1,55 @@
+# Self-contained small-scale QORL Docker Compose stack for local dev and CI.
+# Launch from 11-qorl/ or FineEnvs root:
+#   docker compose -f 11-qorl/data/docker-compose.small.yml up -d --build
+
+services:
+  qorl-postgres:
+    build:
+      context: ../envs/qorl
+      dockerfile: openenv/Dockerfile
+      target: qorl-postgres
+    environment:
+      POSTGRES_DB: qorl_small
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      # Allow docker-entrypoint.sh psql bootstrap while keeping postgresql.conf read-only for clients
+      PGOPTIONS: "-c default_transaction_read_only=off"
+    volumes:
+      - ./small_fixture.sql:/docker-entrypoint-initdb.d/01_small_fixture.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qorl_ro -d qorl_small"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  qorl-openenv-server:
+    build:
+      context: ../envs/qorl
+      dockerfile: openenv/Dockerfile
+      target: qorl-openenv-server
+    depends_on:
+      qorl-postgres:
+        condition: service_healthy
+    environment:
+      QORL_SCALE: small
+      QORL_DATA_DIR: /app/data
+      QORL_PG_URLS: postgresql://qorl_ro:qorl_ro@qorl-postgres:5432/qorl_small
+      QORL_API_TOKEN: ${QORL_API_TOKEN:-}
+      ENABLE_WEB_INTERFACE: "false"
+    volumes:
+      - .:/app/data:ro
+    ports:
+      - "127.0.0.1:8003:8003"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=3)\"",
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s

@@ -1,0 +1,30 @@
+spec_version: 1
+name: qorl_env
+version: "0.1.0"
+type: mcp
+runtime: fastapi
+app: server.app:app
+port: 8003
+validation:
+  reward:
+    range: [-2.31, 2.31]
+    oracle_tolerance: 0.0
+    floor_margin: 0.1
+  resources:
+    cpu: 2.0
+    memory_mb: 2048
+    disk_mb: 1024
+    episode_timeout_s: 1200.0
+  capabilities:
+    verifier:
+      kind: reward_channel
+    declared_tools:
+      - inspect_relation
+      - get_column_stats
+      - get_plan
+      - evaluate_candidate
+      - keep_default
+      - finish
+  types:
+    tags:
+      - sql-optimization
