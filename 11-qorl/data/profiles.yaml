@@ -1,5 +1,5 @@
 # Declarative dataset/environment profiles for QORL (`small`, `imdb`).
-# IMDb archive SHA-256 checksums and expected_row_counts are populated during hydration setup.
+# IMDb archive SHA-256 checksums and canonical 21-table JOB row counts are verified below.
 
 profiles:
   small:
@@ -37,5 +37,32 @@ profiles:
     max_turns: 15
     max_mean_fooling_rate: 0.02
     max_p90_fooling_rate: 0.02
-    expected_row_counts: {}
-    archive_sha256: {}
+    expected_row_counts:
+      aka_name: 901343
+      aka_title: 361472
+      cast_info: 36244344
+      char_name: 3140339
+      comp_cast_type: 4
+      company_name: 234997
+      company_type: 4
+      complete_cast: 135086
+      info_type: 113
+      keyword: 134170
+      kind_type: 7
+      link_type: 18
+      movie_companies: 2609129
+      movie_info: 14835720
+      movie_info_idx: 1380035
+      movie_keyword: 4523930
+      movie_link: 29997
+      name: 4167453
+      person_info: 2024951
+      role_type: 12
+      title: 2527799
+    archive_sha256:
+      # https://event.cwi.nl/da/job/imdb.tgz (1,263,193,115 bytes)
+      imdb_tgz: "25f9d893c54f903366e0c263f88db0d429dbc2b159d4987ebc1e203242a7e988"
+      # https://github.com/gregrahn/join-order-benchmark/archive/a39603662e023e449cb2121997a5034df9e02ebf.tar.gz
+      job_archive: "6a57357a67950dbd507f8a7cebdbed1d0a3806b3de445b8dd20f82f0d4aa7593"
+      # https://github.com/learnedsystems/ceb/archive/9eaaadbdeaba6ae48cbf80b39602b483525ddcf7.tar.gz
+      ceb_archive: "9468492527e90806b2c80d3f9e89bf1ca5d1cca5bb370c28345adfe41aae1ffa"

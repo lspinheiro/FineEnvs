@@ -1,0 +1,53 @@
+# Base Docker Compose template for the dedicated Linux CPU-host IMDb worker pool.
+# Rendered with concrete qorl-postgres-{1..N} services by `data/render_pool.py`.
+
+x-qorl-postgres-worker: &qorl-postgres-worker
+  image: ${QORL_PG_IMAGE:-qorl-postgres}
+  command:
+    - postgres
+    - -c
+    - config_file=/etc/postgresql/postgresql.conf
+    - -c
+    - shared_buffers=1GB
+    - -c
+    - default_transaction_read_only=on
+    - -c
+    - autovacuum=off
+  shm_size: 2g
+  tmpfs:
+    - /var/lib/postgresql/data/base/pgsql_tmp:rw,size=2g,uid=999,gid=999,mode=0700
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U qorl_ro -d imdb"]
+    interval: 2s
+    timeout: 5s
+    retries: 30
+    start_period: 10s
+  restart: unless-stopped
+
+services:
+  qorl-openenv-server:
+    image: ${QORL_OPENENV_IMAGE:-qorl-openenv-server}
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      QORL_SCALE: imdb
+      QORL_DATA_DIR: /app/data
+      QORL_MANIFEST_PATH: /app/data/.hydrated_manifest.json
+      QORL_PG_URLS: ${QORL_PG_URLS:-}
+      QORL_API_TOKEN: ${QORL_API_TOKEN:-}
+      ENABLE_WEB_INTERFACE: "false"
+    ports:
+      - "${QORL_BIND_HOST:-127.0.0.1}:${QORL_PORT:-8003}:8003"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=3)\"",
+        ]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 15s
+    restart: unless-stopped
