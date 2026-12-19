@@ -20,7 +20,8 @@ import httpx
 from openai import AsyncOpenAI
 
 _QORL_ROOT = Path(__file__).resolve().parents[1] / "envs" / "qorl"
-for _p in (str(_QORL_ROOT / "openenv"), str(_QORL_ROOT)):
+_TRAIN_ROOT = Path(__file__).resolve().parents[1] / "train"
+for _p in (str(_QORL_ROOT / "openenv"), str(_QORL_ROOT), str(_TRAIN_ROOT)):
     if _p not in sys.path:
         sys.path.append(_p)
 
@@ -32,6 +33,11 @@ from core import (  # noqa: E402
     load_profiles,
 )
 from core.schema import HydratedManifest, SplitName  # noqa: E402
+from tracking import (  # noqa: E402
+    add_tracker_arguments,
+    log_scalars_once,
+    parse_trackers,
+)
 
 WIN_THRESHOLD = 1.0 + TIE_BAND
 REGRESSION_THRESHOLD = 1.0 - TIE_BAND
@@ -668,7 +674,56 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--output-md", type=Path, default=None, help="Write Markdown report path."
     )
+    add_tracker_arguments(parser, default_project="qorl-eval", include_step=True)
     return parser.parse_args(argv)
+
+
+def _calibration_tracking_scalars(summary: dict[str, Any]) -> dict[str, float]:
+    return {
+        "calibration/queries_calibrated": float(summary.get("queries_calibrated", 0)),
+        "calibration/pool_size": float(summary.get("pool_size", 0)),
+        "calibration/mean_fooling_rate": float(summary.get("mean_fooling_rate", 0.0)),
+        "calibration/p90_fooling_rate": float(summary.get("p90_fooling_rate", 0.0)),
+        "calibration/median_cv": float(summary.get("median_cv", 0.0)),
+        "calibration/mean_query_median_ms": float(
+            summary.get("mean_query_median_ms", 0.0)
+        ),
+        "calibration/projected_full_step_min": float(
+            summary.get("projected_full_step_min", 0.0)
+        ),
+        "calibration/projected_full_gpu_hours": float(
+            summary.get("projected_full_gpu_hours", 0.0)
+        ),
+        "calibration/passed": 1.0 if summary.get("passed") else 0.0,
+    }
+
+
+def _eval_tracking_scalars(report: dict[str, Any]) -> dict[str, float]:
+    scalars: dict[str, float] = {}
+    single = report.get("single") or {}
+    for key in (
+        "valid_candidate_rate",
+        "tasks_scored",
+        "geomean_speedup",
+        "total_workload_speedup",
+        "wins",
+        "regressions",
+    ):
+        if key in single and single[key] is not None:
+            scalars[f"eval/single/{key}"] = float(single[key])
+    best = report.get("best_of_k")
+    if isinstance(best, dict):
+        for key in (
+            "valid_candidate_rate",
+            "tasks_scored",
+            "geomean_speedup",
+            "total_workload_speedup",
+            "wins",
+            "regressions",
+        ):
+            if key in best and best[key] is not None:
+                scalars[f"eval/best_of_k/{key}"] = float(best[key])
+    return scalars
 
 
 async def _async_main(args: argparse.Namespace) -> int:
@@ -708,6 +763,22 @@ async def _async_main(args: argparse.Namespace) -> int:
         if args.output_md:
             args.output_md.parent.mkdir(parents=True, exist_ok=True)
             args.output_md.write_text(md + "\n", encoding="utf-8")
+        trackers = parse_trackers(args.tracker)
+        if trackers:
+            log_scalars_once(
+                trackers=trackers,
+                metrics=_calibration_tracking_scalars(summary),
+                project=args.tracker_project,
+                run_name=args.tracker_run_name or f"calibrate-{args.split}",
+                step=args.tracker_step,
+                config={"mode": "calibrate", "split": args.split, "runs": args.runs},
+                tracker_dir=args.tracker_dir,
+                wandb_mode=args.wandb_mode,
+                wandb_entity=args.wandb_entity,
+                mlflow_tracking_uri=args.mlflow_tracking_uri,
+                trackio_space=args.trackio_space,
+                trackio_bucket=args.trackio_bucket,
+            )
         return 0 if summary["passed"] else 1
 
     report = await run_job_evaluation(
@@ -736,6 +807,28 @@ async def _async_main(args: argparse.Namespace) -> int:
     if args.output_md:
         args.output_md.parent.mkdir(parents=True, exist_ok=True)
         args.output_md.write_text(md + "\n", encoding="utf-8")
+    trackers = parse_trackers(args.tracker)
+    if trackers:
+        log_scalars_once(
+            trackers=trackers,
+            metrics=_eval_tracking_scalars(report),
+            project=args.tracker_project,
+            run_name=args.tracker_run_name
+            or f"eval-{args.split}-{args.model or 'scripted'}",
+            step=args.tracker_step,
+            config={
+                "mode": "eval_job",
+                "split": args.split,
+                "model": args.model or "scripted",
+                "trajectories": args.trajectories,
+            },
+            tracker_dir=args.tracker_dir,
+            wandb_mode=args.wandb_mode,
+            wandb_entity=args.wandb_entity,
+            mlflow_tracking_uri=args.mlflow_tracking_uri,
+            trackio_space=args.trackio_space,
+            trackio_bucket=args.trackio_bucket,
+        )
     return 0
 
 

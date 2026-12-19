@@ -16,6 +16,15 @@ TRAIN_DIR = Path(__file__).resolve().parent
 QORL_ENV_DIR = TRAIN_DIR.parent / "envs" / "qorl"
 OPENENV_DIR = QORL_ENV_DIR / "openenv"
 
+if str(TRAIN_DIR) not in sys.path:
+    sys.path.append(str(TRAIN_DIR))
+
+from tracking import (  # noqa: E402
+    add_tracker_arguments,
+    build_miles_tracking_args,
+    parse_trackers,
+)
+
 DEFAULT_MODEL_TYPE = "qwen3.5-4B"
 DEFAULT_MAX_TURNS = 15
 DEFAULT_MAX_ROLLOUT_TIME_S = 1200
@@ -425,6 +434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print PYTHONPATH, extra_env_vars, conversion command, and train.py args without launching.",
     )
+    add_tracker_arguments(parser, default_project="qorl-rl")
     return parser.parse_args(argv)
 
 
@@ -475,6 +485,26 @@ def main(argv: list[str] | None = None) -> int:
             megatron_to_hf_mode=args.megatron_to_hf_mode,
         )
 
+    trackers = parse_trackers(args.tracker)
+    tracker_run_name = args.tracker_run_name or run_id
+    tracking_flags, tracking_env = build_miles_tracking_args(
+        trackers=trackers,
+        project=args.tracker_project,
+        run_name=tracker_run_name,
+        output_dir=output_dir,
+        tracker_dir=args.tracker_dir,
+        wandb_mode=args.wandb_mode,
+        wandb_entity=args.wandb_entity,
+        mlflow_tracking_uri=args.mlflow_tracking_uri,
+        trackio_space=args.trackio_space,
+        trackio_bucket=args.trackio_bucket,
+    )
+
+    combined_extra_args = [
+        *tracking_flags,
+        *(shlex.split(args.extra_args) if args.extra_args else []),
+    ]
+
     train_args = build_train_args(
         preset=preset,
         prompt_data=prompt_data,
@@ -487,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         num_rollout_override=args.num_rollout,
         megatron_to_hf_mode=args.megatron_to_hf_mode,
         drift_abort_steps=args.drift_abort_steps,
-        extra_args=shlex.split(args.extra_args) if args.extra_args else None,
+        extra_args=combined_extra_args or None,
     )
 
     pythonpath = build_pythonpath(
@@ -495,12 +525,15 @@ def main(argv: list[str] | None = None) -> int:
         megatron_path=megatron_path,
         existing=os.getenv("PYTHONPATH"),
     )
-    extra_env = build_extra_env_vars(
-        openenv_env_url=args.openenv_env_url,
-        run_id=run_id,
-        api_token=args.api_token or None,
-        drift_abort_steps=args.drift_abort_steps,
-    )
+    extra_env = {
+        **build_extra_env_vars(
+            openenv_env_url=args.openenv_env_url,
+            run_id=run_id,
+            api_token=args.api_token or None,
+            drift_abort_steps=args.drift_abort_steps,
+        ),
+        **tracking_env,
+    }
 
     train_cmd = [sys.executable, str(miles_root / "train.py"), *train_args]
 

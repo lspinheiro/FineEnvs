@@ -25,6 +25,7 @@ import generate_trajectories  # noqa: E402
 import qorl_agent_function  # noqa: E402
 import rollout_logger  # noqa: E402
 import run_qorl_rl  # noqa: E402
+import tracking  # noqa: E402
 
 
 class _FakeStatus(enum.Enum):
@@ -528,3 +529,146 @@ def test_real_miles_reward_shaping_parity() -> None:
     raw, adv = anchored_grpo.post_process_rewards(SimpleNamespace(), samples)
     assert raw == pytest.approx([0.6, 0.0, 0.0, 0.0])
     assert adv == pytest.approx([0.3, -0.3, -0.1, 0.0])
+
+
+# ---------------------------------------------------------------------------
+# Opt-in experiment tracking (`tracking.py`, SFT, RL, rollout_logger, eval)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_trackers_and_sft_miles_flag_builders(tmp_path: Path) -> None:
+    assert tracking.parse_trackers("none") == ()
+    assert tracking.parse_trackers("") == ()
+    assert tracking.parse_trackers("wandb, trackio, wandb") == ("wandb", "trackio")
+    with pytest.raises(ValueError, match="Unknown tracker"):
+        tracking.parse_trackers("unknown_tool")
+
+    # Default none -> no flags, report_to="none"
+    sft_kw, sft_env = tracking.build_sft_tracking_kwargs(
+        trackers=(), project="qorl", run_name="r0", output_dir=tmp_path
+    )
+    assert sft_kw == {"report_to": "none"}
+    assert sft_env == {}
+
+    miles_flags, miles_env = tracking.build_miles_tracking_args(
+        trackers=(), project="qorl", run_name="r0", output_dir=tmp_path
+    )
+    assert miles_flags == []
+    assert miles_env == {}
+
+    # Combined wandb + trackio for SFT
+    sft_kw2, sft_env2 = tracking.build_sft_tracking_kwargs(
+        trackers=("wandb", "trackio"),
+        project="qorl-sft",
+        run_name="sft-run1",
+        output_dir=tmp_path,
+        wandb_mode="offline",
+        wandb_entity="my-team",
+        trackio_space="my-org/qorl-trackio",
+    )
+    assert sft_kw2["report_to"] == ["wandb", "trackio"]
+    assert sft_kw2["project"] == "qorl-sft"
+    assert sft_kw2["trackio_space_id"] == "my-org/qorl-trackio"
+    assert sft_env2["WANDB_MODE"] == "offline"
+    assert sft_env2["WANDB_ENTITY"] == "my-team"
+    assert sft_env2["TRACKIO_DIR"].endswith("/trackio")
+
+    # Combined wandb + tensorboard + mlflow + trackio for Miles RL
+    miles_flags2, miles_env2 = tracking.build_miles_tracking_args(
+        trackers=("wandb", "tensorboard", "mlflow", "trackio"),
+        project="qorl-rl",
+        run_name="rl-dev-1",
+        output_dir=tmp_path,
+        wandb_mode="offline",
+        mlflow_tracking_uri="http://mlflow:5000",
+        trackio_space="my-org/qorl-trackio",
+    )
+    joined = " ".join(miles_flags2)
+    assert "--use-wandb --wandb-project qorl-rl" in joined
+    assert "--wandb-mode offline" in joined
+    assert (
+        "--use-tensorboard --tb-project-name qorl-rl --tb-experiment-name rl-dev-1"
+        in joined
+    )
+    assert (
+        "--use-mlflow --mlflow-experiment-name qorl-rl --mlflow-run-name rl-dev-1"
+        in joined
+    )
+    assert "--mlflow-tracking-uri http://mlflow:5000" in joined
+    assert miles_env2["TENSORBOARD_DIR"].endswith("/tensorboard/rl-dev-1")
+    assert miles_env2["QORL_TRACKIO_ENABLED"] == "1"
+    assert miles_env2["QORL_TRACKIO_SPACE_ID"] == "my-org/qorl-trackio"
+
+
+def test_log_scalars_once_and_rollout_trackio_sink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, Any]] = []
+
+    fake_wandb = types.ModuleType("wandb")
+    fake_wandb.init = lambda **kw: events.append(("wandb.init", kw))  # type: ignore[attr-defined]
+    fake_wandb.log = lambda data, step=None: events.append(("wandb.log", (data, step)))  # type: ignore[attr-defined]
+    fake_wandb.finish = lambda: events.append(("wandb.finish", None))  # type: ignore[attr-defined]
+
+    fake_trackio = types.ModuleType("trackio")
+    fake_trackio.init = lambda **kw: events.append(("trackio.init", kw))  # type: ignore[attr-defined]
+    fake_trackio.log = lambda data, step=None: events.append(
+        ("trackio.log", (data, step))
+    )  # type: ignore[attr-defined]
+    fake_trackio.finish = lambda: events.append(("trackio.finish", None))  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.setitem(sys.modules, "trackio", fake_trackio)
+
+    logged = tracking.log_scalars_once(
+        trackers=("wandb", "trackio"),
+        metrics={
+            "eval/single/geomean_speedup": 1.45,
+            "calibration/passed": True,
+            "label": "ignored",
+        },
+        project="qorl-eval",
+        run_name="job-step-800",
+        step=800,
+        config={"split": "job"},
+        tracker_dir=tmp_path,
+        wandb_mode="offline",
+        trackio_space="org/space",
+    )
+    assert logged == ["wandb", "trackio"]
+    assert (
+        "wandb.log",
+        ({"eval/single/geomean_speedup": 1.45, "calibration/passed": 1.0}, 800),
+    ) in events
+    assert (
+        "trackio.log",
+        ({"eval/single/geomean_speedup": 1.45, "calibration/passed": 1.0}, 800),
+    ) in events
+
+    # Verify rollout_logger mirrors qorl/* into Trackio when QORL_TRACKIO_ENABLED=1
+    events.clear()
+    rollout_logger.reset_drift_state()
+    monkeypatch.setenv("QORL_TRACKIO_ENABLED", "1")
+    monkeypatch.setenv("QORL_TRACKIO_PROJECT", "qorl-rl")
+    monkeypatch.setenv("QORL_TRACKIO_RUN_NAME", "rl-dev")
+
+    extra: dict[str, Any] = {}
+    ret = rollout_logger.log_rollout(
+        5,
+        SimpleNamespace(drift_abort_steps=3),
+        [_FakeSample(reward=0.2, group_index=0, rollout_id=0)],
+        extra,
+        3.0,
+    )
+    assert ret is False
+    assert any(
+        kind == "trackio.init" and payload["project"] == "qorl-rl"
+        for kind, payload in events
+    )
+    assert any(
+        kind == "trackio.log"
+        and payload[1] == 5
+        and "qorl/median_speedup" in payload[0]
+        for kind, payload in events
+    )
+    rollout_logger.reset_drift_state()

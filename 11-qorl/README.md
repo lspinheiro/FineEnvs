@@ -83,11 +83,25 @@ docker compose -f /var/lib/qorl/imdb/docker-compose.rendered.yml up -d
 python 11-qorl/eval/evaluate_job.py --calibrate --env-url http://<cpu-host>:8003
 
 # Teacher trajectory generation, TRL SFT warm-start, Miles RL (dev/full presets), and JOB 113 eval (Milestones 3–4)
-python 11-qorl/train/generate_trajectories.py --env-url http://<cpu-host>:8003
-python 11-qorl/train/run_qorl_sft.py
-python 11-qorl/train/run_qorl_rl.py --preset dev --openenv-env-url http://<cpu-host>:8003
+python 11-qorl/train/generate_trajectories.py --env-url http://<cpu-host>:8003 --output-dir /tmp/qorl-sft
+python 11-qorl/train/run_qorl_sft.py --chat-template-path <miles>/miles/utils/chat_template_utils/templates/qwen3.5_fixed.jinja --train-jsonl /tmp/qorl-sft/train.jsonl --output-dir /tmp/qorl-sft-ckpt
+python 11-qorl/train/run_qorl_rl.py --preset dev --openenv-env-url http://<cpu-host>:8003 --checkpoint /tmp/qorl-sft-ckpt --prompt-data /tmp/ceb_train.jsonl --output-dir /tmp/qorl-rl-dev
 python 11-qorl/eval/evaluate_job.py --eval-job --env-url http://<cpu-host>:8003
 ```
+
+### Optional Experiment Tracking
+
+Experiment tracking is **opt-in** (`--tracker none` by default, zero tracking dependencies required). Install optional SDKs via `uv sync --project 11-qorl/train --extra tracking` and pass `--tracker` (single or comma-separated from `wandb`, `tensorboard`, `mlflow`, `trackio`) to `run_qorl_sft.py`, `run_qorl_rl.py`, or `evaluate_job.py`:
+
+```bash
+# Full SFT + Miles RL + JOB eval curves in W&B (or --tracker tensorboard / mlflow / wandb,trackio)
+python 11-qorl/train/run_qorl_sft.py ... --tracker wandb --tracker-project qorl
+python 11-qorl/train/run_qorl_rl.py ... --tracker wandb,trackio --tracker-project qorl --trackio-space <user>/qorl-trackio
+python 11-qorl/eval/evaluate_job.py --eval-job ... --tracker wandb --tracker-project qorl --tracker-step 800
+```
+
+- `wandb`, `tensorboard`, and `mlflow` wire directly into TRL `report_to` and Miles' native `--use-*` backends (logging both Megatron `train/*` and `qorl/*` rollout metrics).
+- `trackio` wires natively into TRL SFT and logs `qorl/*` rollout metrics + JOB 113 summaries from a single process (safe local SQLite + optional `--trackio-space` HF Space sync).
 
 ## Attribution & Licensing
 

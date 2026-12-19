@@ -14,6 +14,7 @@ from anchored_grpo import (
     extract_timed_candidates_used,
     post_process_rewards,
 )
+from tracking import TrackioRolloutSink
 
 LOGGER = logging.getLogger(__name__)
 
@@ -22,11 +23,13 @@ MIN_DRIFT_QUERY_MS = 20.0
 DEFAULT_DRIFT_ABORT_STEPS = 3
 
 _DRIFT_STATE: dict[str, int] = {"consecutive_steps": 0}
+_TRACKIO_SINK = TrackioRolloutSink()
 
 
 def reset_drift_state() -> None:
-    """Reset module-level consecutive drift counter (used by tests and fresh runs)."""
+    """Reset module-level consecutive drift counter and optional Trackio sink."""
     _DRIFT_STATE["consecutive_steps"] = 0
+    _TRACKIO_SINK.reset()
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -165,21 +168,22 @@ def log_rollout(
         drift_gt5_count / drift_eligible if drift_eligible > 0 else 0.0
     )
 
-    rollout_extra_metrics.update(
-        {
-            "qorl/hint_applied_rate": hint_applied_rate,
-            "qorl/hint_ignored_rate": hint_ignored_rate,
-            "qorl/default_equiv_rate": default_equiv_rate,
-            "qorl/keep_default_rate": keep_default_rate,
-            "qorl/tie_band_rate": tie_band_rate,
-            "qorl/timeout_rate": timeout_rate,
-            "qorl/median_speedup": median_speedup,
-            "qorl/p95_speedup": p95_speedup,
-            "qorl/nonzero_adv_group_frac": nonzero_adv_group_frac,
-            "qorl/default_disp_p95_ratio": default_disp_p95_ratio,
-            "qorl/default_adj_gt5pct_rate": default_adj_gt5pct_rate,
-        }
-    )
+    qorl_metrics = {
+        "qorl/hint_applied_rate": hint_applied_rate,
+        "qorl/hint_ignored_rate": hint_ignored_rate,
+        "qorl/default_equiv_rate": default_equiv_rate,
+        "qorl/keep_default_rate": keep_default_rate,
+        "qorl/tie_band_rate": tie_band_rate,
+        "qorl/timeout_rate": timeout_rate,
+        "qorl/median_speedup": median_speedup,
+        "qorl/p95_speedup": p95_speedup,
+        "qorl/nonzero_adv_group_frac": nonzero_adv_group_frac,
+        "qorl/default_disp_p95_ratio": default_disp_p95_ratio,
+        "qorl/default_adj_gt5pct_rate": default_adj_gt5pct_rate,
+    }
+    rollout_extra_metrics.update(qorl_metrics)
+    step_int = rollout_id if isinstance(rollout_id, int) else None
+    _TRACKIO_SINK.log(qorl_metrics, step=step_int)
 
     drift_abort_steps = _resolve_drift_abort_steps(fn_args)
     if drift_eligible > 0 and default_adj_gt5pct_rate > DRIFT_RATE_THRESHOLD:

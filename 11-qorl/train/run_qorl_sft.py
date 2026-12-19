@@ -7,10 +7,22 @@ import argparse
 import copy
 import json
 import math
+import os
 import re
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+_TRAIN_DIR = str(Path(__file__).resolve().parent)
+if _TRAIN_DIR not in sys.path:
+    sys.path.append(_TRAIN_DIR)
+
+from tracking import (  # noqa: E402
+    add_tracker_arguments,
+    build_sft_tracking_kwargs,
+    parse_trackers,
+)
 
 # Expected HF config.json geometry matching Miles' `scripts/models/qwen3.5-4B.py`.
 QWEN35_4B_EXPECTED_GEOMETRY: dict[str, int | float] = {
@@ -465,6 +477,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Validate config geometry, template rendering, and dataset stats without training.",
     )
+    add_tracker_arguments(parser, default_project="qorl-sft")
     return parser.parse_args(argv)
 
 
@@ -525,6 +538,21 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"ERROR: No training records found in {args.train_jsonl}")
 
     extra_kwargs = dict(args.chat_template_kwargs or {})
+    output_dir = args.output_dir.resolve()
+    trackers = parse_trackers(args.tracker)
+    run_name = args.tracker_run_name or f"sft-{output_dir.name}"
+    sft_track_kwargs, track_env = build_sft_tracking_kwargs(
+        trackers=trackers,
+        project=args.tracker_project,
+        run_name=run_name,
+        output_dir=output_dir,
+        tracker_dir=args.tracker_dir,
+        wandb_mode=args.wandb_mode,
+        wandb_entity=args.wandb_entity,
+        mlflow_tracking_uri=args.mlflow_tracking_uri,
+        trackio_space=args.trackio_space,
+        trackio_bucket=args.trackio_bucket,
+    )
 
     if args.dry_run:
         for idx, rec in enumerate(train_records):
@@ -539,9 +567,12 @@ def main(argv: list[str] | None = None) -> int:
             if idx == 0:
                 print(
                     f"[dry-run] Verified cumulative prefix rendering on {len(train_records)} "
-                    f"train and {len(val_records)} val record(s)."
+                    f"train and {len(val_records)} val record(s) "
+                    f"(trackers={list(trackers) or ['none']})."
                 )
         return 0
+
+    os.environ.update(track_env)
 
     import torch
     from datasets import Dataset
@@ -584,7 +615,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     model.config.use_cache = False
 
-    output_dir = args.output_dir.resolve()
     sft_config = SFTConfig(
         output_dir=str(output_dir),
         num_train_epochs=args.epochs,
@@ -604,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
         save_strategy="epoch",
         eval_strategy="epoch" if val_ds is not None else "no",
         seed=args.seed,
-        report_to="none",
+        **sft_track_kwargs,
     )
 
     trainer = SFTTrainer(
