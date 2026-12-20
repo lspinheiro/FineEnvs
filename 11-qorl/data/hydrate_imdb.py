@@ -414,12 +414,13 @@ def _measure_query_baselines(
         runs: list[float] = []
         failed_reason: str | None = None
 
+        sql_clean = query.sql.strip().rstrip(";")
         for run_num in range(4):  # 1 warm-up + 3 timed runs
             stmt = (
                 "BEGIN TRANSACTION READ ONLY; "
                 "SET LOCAL pg_hint_plan.enable_hint = off; "
                 f"SET LOCAL statement_timeout = '{timeout_ms}ms'; "
-                f"EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON, FORMAT JSON) {query.sql}; "
+                f"EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON, FORMAT JSON) {sql_clean}; "
                 "ROLLBACK;"
             )
             res = _run_cmd(
@@ -452,17 +453,13 @@ def _measure_query_baselines(
                     failed_reason = f"default_error: {err[:160]}"
                 break
 
-            # Last JSON array in output corresponds to EXPLAIN output
-            json_lines = [
-                ln for ln in res.stdout.splitlines() if ln.strip().startswith("[")
-            ]
-            if not json_lines:
-                # Re-join multiline JSON between first '[' and last ']'
-                raw = res.stdout
-                lo, hi = raw.find("["), raw.rfind("]")
-                explain_json = json.loads(raw[lo : hi + 1])
-            else:
-                explain_json = json.loads(json_lines[-1])
+            # PostgreSQL EXPLAIN (FORMAT JSON) emits a pretty-printed multiline JSON array.
+            raw = res.stdout
+            lo, hi = raw.find("["), raw.rfind("]")
+            if lo == -1 or hi <= lo:
+                failed_reason = f"default_invalid_explain_json: {raw.strip()[:160]}"
+                break
+            explain_json = json.loads(raw[lo : hi + 1])
 
             if run_num >= 1:
                 runs.append(extract_execution_time_ms(explain_json))
@@ -496,6 +493,7 @@ def hydrate_imdb(
     skip_checksum: bool,
     force: bool,
     dry_run: bool,
+    reuse_pgdata: bool = False,
 ) -> HydratedManifest | None:
     """Execute the full idempotent IMDb hydration, verification, and manifest generation."""
     data_dir = data_dir.resolve()
@@ -596,9 +594,13 @@ def hydrate_imdb(
         _safe_extract_tar(imdb_tgz, csv_dir)
 
     pgdata_dir = data_dir / "pgdata"
-    if pgdata_dir.exists():
-        shutil.rmtree(pgdata_dir)
-    pgdata_dir.mkdir(parents=True, exist_ok=True)
+    reusing = reuse_pgdata and (pgdata_dir / "PG_VERSION").exists()
+    if not reusing:
+        if pgdata_dir.exists():
+            shutil.rmtree(pgdata_dir)
+        pgdata_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        print(f"[postgres] Reusing existing PGDATA at {pgdata_dir}...")
 
     container_name = f"qorl-imdb-hydrate-{os.getpid()}"
     try:
@@ -645,62 +647,65 @@ def hydrate_imdb(
         )
         _wait_for_pg_ready(container_name)
 
-        print("[postgres] Creating schema, pg_hint_plan extension, and qorl_ro role...")
-        _psql_exec(
-            container_name,
-            "CREATE EXTENSION IF NOT EXISTS pg_hint_plan; "
-            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qorl_ro') "
-            "THEN CREATE ROLE qorl_ro LOGIN PASSWORD 'qorl_ro'; END IF; END $$; "
-            "ALTER ROLE qorl_ro SET default_transaction_read_only = on;",
-        )
-        _run_cmd(
-            [
-                "docker",
-                "exec",
-                container_name,
-                "psql",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-U",
-                "postgres",
-                "-d",
-                "imdb",
-                "-f",
-                "/work/schema.sql",
-            ]
-        )
-
-        print("[postgres] Bulk loading 21 IMDb CSV tables...")
-        for table in IMDB_TABLES:
+        if not reusing:
+            print(
+                "[postgres] Creating schema, pg_hint_plan extension, and qorl_ro role..."
+            )
             _psql_exec(
                 container_name,
-                f"COPY {table} FROM '/csv/{table}.csv' WITH (FORMAT csv, ESCAPE '\\');",
+                "CREATE EXTENSION IF NOT EXISTS pg_hint_plan; "
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qorl_ro') "
+                "THEN CREATE ROLE qorl_ro LOGIN PASSWORD 'qorl_ro'; END IF; END $$; "
+                "ALTER ROLE qorl_ro SET default_transaction_read_only = on;",
+            )
+            _run_cmd(
+                [
+                    "docker",
+                    "exec",
+                    container_name,
+                    "psql",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "imdb",
+                    "-f",
+                    "/work/schema.sql",
+                ]
             )
 
-        print(
-            "[postgres] Creating deterministic FK indexes and granting read-only access..."
-        )
-        _run_cmd(
-            [
-                "docker",
-                "exec",
+            print("[postgres] Bulk loading 21 IMDb CSV tables...")
+            for table in IMDB_TABLES:
+                _psql_exec(
+                    container_name,
+                    f"COPY {table} FROM '/csv/{table}.csv' WITH (FORMAT csv, ESCAPE '\\');",
+                )
+
+            print(
+                "[postgres] Creating deterministic FK indexes and granting read-only access..."
+            )
+            _run_cmd(
+                [
+                    "docker",
+                    "exec",
+                    container_name,
+                    "psql",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    "imdb",
+                    "-f",
+                    "/work/fkindexes.sql",
+                ]
+            )
+            _psql_exec(
                 container_name,
-                "psql",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-U",
-                "postgres",
-                "-d",
-                "imdb",
-                "-f",
-                "/work/fkindexes.sql",
-            ]
-        )
-        _psql_exec(
-            container_name,
-            "GRANT USAGE ON SCHEMA public TO qorl_ro; "
-            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO qorl_ro;",
-        )
+                "GRANT USAGE ON SCHEMA public TO qorl_ro; "
+                "GRANT SELECT ON ALL TABLES IN SCHEMA public TO qorl_ro;",
+            )
 
         print("[postgres] Verifying row counts across all 21 IMDb tables...")
         actual_counts: dict[str, int] = {}
@@ -712,13 +717,14 @@ def hydrate_imdb(
         if profile.expected_row_counts:
             verify_expected_row_counts(actual_counts, profile.expected_row_counts)
 
-        print("[postgres] Running VACUUM FREEZE ANALYZE and CHECKPOINT...")
-        _psql_exec(
-            container_name,
-            f"ALTER DATABASE imdb SET default_statistics_target = {DEFAULT_STATISTICS_TARGET};",
-        )
-        _psql_exec(container_name, "VACUUM FREEZE ANALYZE;")
-        _psql_exec(container_name, "CHECKPOINT;")
+        if not reusing:
+            print("[postgres] Running VACUUM FREEZE ANALYZE and CHECKPOINT...")
+            _psql_exec(
+                container_name,
+                f"ALTER DATABASE imdb SET default_statistics_target = {DEFAULT_STATISTICS_TARGET};",
+            )
+            _psql_exec(container_name, "VACUUM FREEZE ANALYZE;")
+            _psql_exec(container_name, "CHECKPOINT;")
 
         pg_version = _psql_exec(
             container_name, "SHOW server_version;", tuples_only=True
@@ -856,6 +862,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Validate free disk space and profile config without downloading or loading.",
     )
+    parser.add_argument(
+        "--reuse-pgdata",
+        action="store_true",
+        help="Reuse an already loaded/vacuumed PGDATA directory (verifies row counts and runs baselines).",
+    )
     return parser.parse_args(argv)
 
 
@@ -877,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_checksum=args.skip_checksum,
         force=args.force,
         dry_run=args.dry_run,
+        reuse_pgdata=args.reuse_pgdata,
     )
     return 0
 
