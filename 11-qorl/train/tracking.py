@@ -18,6 +18,19 @@ LOGGER = logging.getLogger(__name__)
 
 VALID_TRACKERS: tuple[str, ...] = ("wandb", "tensorboard", "mlflow", "trackio")
 MILES_NATIVE_TRACKERS: tuple[str, ...] = ("wandb", "tensorboard", "mlflow")
+_SENSITIVE_ENV_TOKENS: tuple[str, ...] = ("TOKEN", "KEY", "SECRET", "PASSWORD")
+
+
+def redact_env_vars(env_vars: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of `env_vars` with secret-like values masked for safe logging/dry-run."""
+    redacted: dict[str, str] = {}
+    for key, val in env_vars.items():
+        upper = key.upper()
+        if val and any(tok in upper for tok in _SENSITIVE_ENV_TOKENS):
+            redacted[key] = "***REDACTED***"
+        else:
+            redacted[key] = val
+    return redacted
 
 
 def parse_trackers(raw: str | None) -> tuple[str, ...]:
@@ -197,6 +210,10 @@ def build_miles_tracking_args(
             flags.extend(["--wandb-mode", wandb_mode])
         if wandb_entity:
             flags.extend(["--wandb-team", wandb_entity])
+        wandb_api_key = os.getenv("WANDB_API_KEY", "").strip()
+        if wandb_api_key:
+            # Forward via Ray runtime_env (`extra_env_vars`), never CLI argv (`--wandb-key`).
+            env_vars["WANDB_API_KEY"] = wandb_api_key
 
     if "tensorboard" in trackers:
         flags.extend(
@@ -234,6 +251,9 @@ def build_miles_tracking_args(
             env_vars["QORL_TRACKIO_SPACE_ID"] = trackio_space
         if trackio_bucket:
             env_vars["QORL_TRACKIO_BUCKET_ID"] = trackio_bucket
+        hf_token = os.getenv("HF_TOKEN", "").strip()
+        if hf_token:
+            env_vars["HF_TOKEN"] = hf_token
 
     return flags, env_vars
 

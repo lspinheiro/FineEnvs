@@ -23,6 +23,7 @@ from tracking import (  # noqa: E402
     add_tracker_arguments,
     build_miles_tracking_args,
     parse_trackers,
+    redact_env_vars,
 )
 
 DEFAULT_MODEL_TYPE = "qwen3.5-4B"
@@ -539,7 +540,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         print(f"PYTHONPATH={pythonpath}")
-        print(f"EXTRA_ENV_VARS={extra_env}")
+        print(f"EXTRA_ENV_VARS={redact_env_vars(extra_env)}")
         if conv_cmd is not None:
             print("CONVERT_CMD:", " ".join(shlex.quote(c) for c in conv_cmd))
         print("TRAIN_CMD:", " ".join(shlex.quote(c) for c in train_cmd))

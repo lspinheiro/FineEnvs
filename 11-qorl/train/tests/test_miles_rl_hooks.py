@@ -672,3 +672,30 @@ def test_log_scalars_once_and_rollout_trackio_sink(
         for kind, payload in events
     )
     rollout_logger.reset_drift_state()
+
+
+def test_miles_tracking_forwards_env_secrets_and_redacts_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WANDB_API_KEY", "wb-secret-123")
+    monkeypatch.setenv("HF_TOKEN", "hf-secret-456")
+
+    flags, env_vars = tracking.build_miles_tracking_args(
+        trackers=("wandb", "trackio"),
+        project="qorl",
+        run_name="rl-1",
+        output_dir=tmp_path,
+    )
+    # Secrets forwarded in runtime_env dict, NEVER placed on CLI argv
+    assert "wb-secret-123" not in " ".join(flags)
+    assert "--wandb-key" not in flags
+    assert env_vars["WANDB_API_KEY"] == "wb-secret-123"
+    assert env_vars["HF_TOKEN"] == "hf-secret-456"
+
+    redacted = tracking.redact_env_vars(
+        {**env_vars, "QORL_API_TOKEN": "tok-789", "QORL_RUN_ID": "rl-1"}
+    )
+    assert redacted["WANDB_API_KEY"] == "***REDACTED***"
+    assert redacted["HF_TOKEN"] == "***REDACTED***"
+    assert redacted["QORL_API_TOKEN"] == "***REDACTED***"
+    assert redacted["QORL_RUN_ID"] == "rl-1"
