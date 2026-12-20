@@ -699,3 +699,24 @@ def test_miles_tracking_forwards_env_secrets_and_redacts_dry_run(
     assert redacted["HF_TOKEN"] == "***REDACTED***"
     assert redacted["QORL_API_TOKEN"] == "***REDACTED***"
     assert redacted["QORL_RUN_ID"] == "rl-1"
+
+
+def test_run_qorl_rl_resume_from_overrides_load_without_duplicating_flag(
+    tmp_path: Path,
+) -> None:
+    sft_td = tmp_path / "sft_torch_dist"
+    resume_td = tmp_path / "resume_step_100"
+    args_list = run_qorl_rl.build_train_args(
+        preset=run_qorl_rl.PRESETS["dev"],
+        prompt_data=tmp_path / "ceb.jsonl",
+        hf_checkpoint=tmp_path / "sft_hf",
+        torch_dist_checkpoint=sft_td,
+        load_checkpoint=resume_td,
+        save_dir=tmp_path / "ckpt",
+        save_hf_dir=tmp_path / "ckpt_hf",
+        tito_model="qwen35",
+        model_args=[],
+    )
+    assert args_list.count("--load") == 1
+    assert args_list[args_list.index("--load") + 1] == str(resume_td)
+    assert args_list[args_list.index("--ref-load") + 1] == str(sft_td)

@@ -171,6 +171,7 @@ def build_train_args(
     save_hf_dir: Path,
     tito_model: str,
     model_args: list[str],
+    load_checkpoint: Path | None = None,
     num_rollout_override: int | None = None,
     megatron_to_hf_mode: str | None = None,
     drift_abort_steps: int = 3,
@@ -180,6 +181,7 @@ def build_train_args(
     num_rollout = (
         num_rollout_override if num_rollout_override is not None else preset.num_rollout
     )
+    resolved_load = load_checkpoint or torch_dist_checkpoint
 
     args: list[str] = [
         *model_args,
@@ -187,7 +189,7 @@ def build_train_args(
         "--hf-checkpoint",
         str(hf_checkpoint),
         "--load",
-        str(torch_dist_checkpoint),
+        str(resolved_load),
         "--ref-load",
         str(torch_dist_checkpoint),
         "--save",
@@ -350,6 +352,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="HF checkpoint directory when --checkpoint points directly to a torch_dist dir.",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help="Optional Megatron torch_dist checkpoint dir to resume `--load` from while keeping `--ref-load` anchored to `--checkpoint`.",
     )
     parser.add_argument(
         "--prompt-data",
@@ -515,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         save_hf_dir=output_dir / "checkpoints_hf",
         tito_model=args.tito_model,
         model_args=model_args,
+        load_checkpoint=args.resume_from.resolve() if args.resume_from else None,
         num_rollout_override=args.num_rollout,
         megatron_to_hf_mode=args.megatron_to_hf_mode,
         drift_abort_steps=args.drift_abort_steps,
