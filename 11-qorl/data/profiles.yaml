@@ -55,10 +55,10 @@ profiles:
       movie_info_idx: 1380035
       movie_keyword: 4523930
       movie_link: 29997
-      name: 4167453
-      person_info: 2024951
+      name: 4167491
+      person_info: 2963664
       role_type: 12
-      title: 2527799
+      title: 2528312
     archive_sha256:
       # https://event.cwi.nl/da/job/imdb.tgz (1,263,193,115 bytes)
       imdb_tgz: "25f9d893c54f903366e0c263f88db0d429dbc2b159d4987ebc1e203242a7e988"
