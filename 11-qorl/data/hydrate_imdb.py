@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import pickle
+import queue
 import re
 import shutil
 import statistics
@@ -15,8 +16,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 _QORL_ROOT = str(Path(__file__).resolve().parents[1] / "envs" / "qorl")
@@ -400,6 +403,65 @@ def _psql_exec(
     return res.stdout.strip()
 
 
+def _measure_single_query_baseline(
+    container_name: str,
+    query: BenchmarkQuery,
+    *,
+    timeout_ms: int = BASELINE_TIMEOUT_MS,
+) -> tuple[float | None, str | None]:
+    """Measure one query's default_baseline_ms (median of 3 warmed runs) or exclusion reason."""
+    runs: list[float] = []
+    sql_clean = query.sql.strip().rstrip(";")
+
+    for run_num in range(4):  # 1 warm-up + 3 timed runs
+        stmt = (
+            "BEGIN TRANSACTION READ ONLY; "
+            "SET LOCAL pg_hint_plan.enable_hint = off; "
+            f"SET LOCAL statement_timeout = '{timeout_ms}ms'; "
+            f"EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON, FORMAT JSON) {sql_clean}; "
+            "ROLLBACK;"
+        )
+        res = _run_cmd(
+            [
+                "docker",
+                "exec",
+                container_name,
+                "psql",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-t",
+                "-A",
+                "-U",
+                "qorl_ro",
+                "-d",
+                "imdb",
+                "-c",
+                stmt,
+            ],
+            check=False,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            err_low = err.lower()
+            if "statement timeout" in err_low:
+                return None, f"default_timeout_gt_{timeout_ms}ms"
+            if "temp_file_limit" in err_low:
+                return None, "default_temp_spill_gt_512mb"
+            return None, f"default_error: {err[:160]}"
+
+        # PostgreSQL EXPLAIN (FORMAT JSON) emits a pretty-printed multiline JSON array.
+        raw = res.stdout
+        lo, hi = raw.find("["), raw.rfind("]")
+        if lo == -1 or hi <= lo:
+            return None, f"default_invalid_explain_json: {raw.strip()[:160]}"
+        explain_json = json.loads(raw[lo : hi + 1])
+
+        if run_num >= 1:
+            runs.append(extract_execution_time_ms(explain_json))
+
+    return (round(float(statistics.median(runs)), 3) if runs else None), None
+
+
 def _measure_query_baselines(
     container_name: str,
     queries: list[BenchmarkQuery],
@@ -409,73 +471,207 @@ def _measure_query_baselines(
     """Measure per-query default_baseline_ms (median of 3 warmed runs) and flag exclusions."""
     baselines: dict[str, float] = {}
     excluded: dict[str, str] = {}
+    t0 = time.monotonic()
 
     for idx, query in enumerate(queries, start=1):
-        runs: list[float] = []
-        failed_reason: str | None = None
-
-        sql_clean = query.sql.strip().rstrip(";")
-        for run_num in range(4):  # 1 warm-up + 3 timed runs
-            stmt = (
-                "BEGIN TRANSACTION READ ONLY; "
-                "SET LOCAL pg_hint_plan.enable_hint = off; "
-                f"SET LOCAL statement_timeout = '{timeout_ms}ms'; "
-                f"EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON, FORMAT JSON) {sql_clean}; "
-                "ROLLBACK;"
-            )
-            res = _run_cmd(
-                [
-                    "docker",
-                    "exec",
-                    container_name,
-                    "psql",
-                    "-v",
-                    "ON_ERROR_STOP=1",
-                    "-t",
-                    "-A",
-                    "-U",
-                    "qorl_ro",
-                    "-d",
-                    "imdb",
-                    "-c",
-                    stmt,
-                ],
-                check=False,
-            )
-            if res.returncode != 0:
-                err = (res.stderr or res.stdout).strip()
-                err_low = err.lower()
-                if "statement timeout" in err_low:
-                    failed_reason = f"default_timeout_gt_{timeout_ms}ms"
-                elif "temp_file_limit" in err_low:
-                    failed_reason = "default_temp_spill_gt_512mb"
-                else:
-                    failed_reason = f"default_error: {err[:160]}"
-                break
-
-            # PostgreSQL EXPLAIN (FORMAT JSON) emits a pretty-printed multiline JSON array.
-            raw = res.stdout
-            lo, hi = raw.find("["), raw.rfind("]")
-            if lo == -1 or hi <= lo:
-                failed_reason = f"default_invalid_explain_json: {raw.strip()[:160]}"
-                break
-            explain_json = json.loads(raw[lo : hi + 1])
-
-            if run_num >= 1:
-                runs.append(extract_execution_time_ms(explain_json))
-
+        median_ms, failed_reason = _measure_single_query_baseline(
+            container_name, query, timeout_ms=timeout_ms
+        )
         if failed_reason is not None:
             excluded[query.query_id] = failed_reason
-        elif runs:
-            baselines[query.query_id] = round(float(statistics.median(runs)), 3)
+        elif median_ms is not None:
+            baselines[query.query_id] = median_ms
 
         if idx % 50 == 0 or idx == len(queries):
+            elapsed = max(0.001, time.monotonic() - t0)
+            rate = idx / (elapsed / 60.0)
             print(
                 f"[baseline] Measured {idx}/{len(queries)} queries "
-                f"(valid={len(baselines)}, excluded={len(excluded)})"
+                f"(valid={len(baselines)}, excluded={len(excluded)}, "
+                f"rate={rate:.1f}/min)"
             )
 
     return baselines, excluded
+
+
+def _read_online_cpus() -> list[int]:
+    """Return sorted list of online Linux CPU IDs (supports 0-N and even-stride 0,2,4,...)."""
+    online_path = Path("/sys/devices/system/cpu/online")
+    if not online_path.exists():
+        return list(range(os.cpu_count() or 1))
+    spec = online_path.read_text(encoding="utf-8").strip()
+    cpus: list[int] = []
+    for part in spec.split(","):
+        token = part.strip()
+        if "-" in token:
+            lo, hi = (int(x) for x in token.split("-", 1))
+            cpus.extend(range(lo, hi + 1))
+        elif token:
+            cpus.append(int(token))
+    return cpus
+
+
+def _is_mountpoint(path: Path) -> bool:
+    if not path.exists():
+        return False
+    res = subprocess.run(["mountpoint", "-q", str(path)], check=False)
+    return res.returncode == 0
+
+
+def _measure_query_baselines_parallel(
+    *,
+    pgdata_dir: Path,
+    pg_image: str,
+    queries: list[BenchmarkQuery],
+    workers: int,
+    cores_per_worker: int = 4,
+    timeout_ms: int = BASELINE_TIMEOUT_MS,
+) -> tuple[dict[str, float], dict[str, str]]:
+    """Measure baselines in parallel across N isolated overlayfs + cpuset PostgreSQL workers."""
+    vmtouch = shutil.which("vmtouch")
+    if vmtouch:
+        print(f"[baseline] Pre-warming OS page cache for {pgdata_dir} via vmtouch...")
+        _run_cmd([vmtouch, "-t", "-q", str(pgdata_dir)])
+
+    online_cpus = _read_online_cpus()
+    os_reserve = 4 if len(online_cpus) >= 4 + workers * cores_per_worker else 0
+    if len(online_cpus) < os_reserve + workers * cores_per_worker:
+        raise RuntimeError(
+            f"Need at least {workers * cores_per_worker} online CPUs for "
+            f"--baseline-workers={workers} x {cores_per_worker} cores; found {len(online_cpus)}."
+        )
+
+    overlays_root = pgdata_dir.parent / "baseline_overlays"
+    overlays_root.mkdir(parents=True, exist_ok=True)
+    containers: list[str] = []
+    mounted_dirs: list[Path] = []
+    pid = os.getpid()
+
+    try:
+        for idx in range(1, workers + 1):
+            wdir = overlays_root / f"worker-{idx}"
+            rw = wdir / "rw"
+            merged = wdir / "merged"
+            rw.mkdir(parents=True, exist_ok=True)
+            merged.mkdir(parents=True, exist_ok=True)
+
+            for target in (merged, rw):
+                if _is_mountpoint(target):
+                    _run_cmd(["umount", str(target)])
+
+            _run_cmd(["mount", "-t", "tmpfs", "-o", "size=512m", "tmpfs", str(rw)])
+            mounted_dirs.append(rw)
+            upper = rw / "upper"
+            work = rw / "work"
+            upper.mkdir(parents=True, exist_ok=True)
+            work.mkdir(parents=True, exist_ok=True)
+            opts = f"lowerdir={pgdata_dir},upperdir={upper},workdir={work}"
+            _run_cmd(
+                [
+                    "mount",
+                    "-t",
+                    "overlay",
+                    f"qorl_bl_ov_{idx}",
+                    "-o",
+                    opts,
+                    str(merged),
+                ]
+            )
+            mounted_dirs.append(merged)
+
+            cpu_slice = online_cpus[
+                os_reserve + (idx - 1) * cores_per_worker : os_reserve
+                + idx * cores_per_worker
+            ]
+            cpuset = ",".join(str(c) for c in cpu_slice)
+            cname = f"qorl-imdb-baseline-{pid}-{idx}"
+            _run_cmd(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    cname,
+                    "--cpuset-cpus",
+                    cpuset,
+                    "--shm-size=2g",
+                    "--tmpfs",
+                    "/var/lib/postgresql/data/base/pgsql_tmp:rw,size=2g,uid=999,gid=999,mode=0700",
+                    "-v",
+                    f"{merged}:/var/lib/postgresql/data:rw",
+                    pg_image,
+                    "postgres",
+                    "-c",
+                    "config_file=/etc/postgresql/postgresql.conf",
+                    "-c",
+                    "shared_buffers=1GB",
+                    "-c",
+                    "default_transaction_read_only=on",
+                    "-c",
+                    "autovacuum=off",
+                ]
+            )
+            containers.append(cname)
+
+        for cname in containers:
+            _wait_for_pg_ready(cname)
+        print(
+            f"[baseline] {workers} isolated overlayfs workers ready "
+            f"({cores_per_worker} CPUs/worker, shared_buffers=1GB); "
+            f"measuring {len(queries)} queries..."
+        )
+
+        work_q: queue.Queue[BenchmarkQuery] = queue.Queue()
+        for q in queries:
+            work_q.put(q)
+
+        baselines: dict[str, float] = {}
+        excluded: dict[str, str] = {}
+        done_count = 0
+        lock = threading.Lock()
+        t0 = time.monotonic()
+
+        def _worker_loop(cname: str) -> None:
+            nonlocal done_count
+            while True:
+                try:
+                    q = work_q.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    median_ms, failed_reason = _measure_single_query_baseline(
+                        cname, q, timeout_ms=timeout_ms
+                    )
+                    with lock:
+                        if failed_reason is not None:
+                            excluded[q.query_id] = failed_reason
+                        elif median_ms is not None:
+                            baselines[q.query_id] = median_ms
+                        done_count += 1
+                        if done_count % 50 == 0 or done_count == len(queries):
+                            elapsed = max(0.001, time.monotonic() - t0)
+                            rate = done_count / (elapsed / 60.0)
+                            print(
+                                f"[baseline] Measured {done_count}/{len(queries)} queries "
+                                f"(valid={len(baselines)}, excluded={len(excluded)}, "
+                                f"rate={rate:.1f}/min)"
+                            )
+                finally:
+                    work_q.task_done()
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_worker_loop, cname) for cname in containers]
+            for fut in futs:
+                fut.result()
+
+        return baselines, excluded
+    finally:
+        for cname in containers:
+            _run_cmd(["docker", "rm", "-f", cname], check=False)
+        for target in reversed(mounted_dirs):
+            if _is_mountpoint(target):
+                _run_cmd(["umount", str(target)], check=False)
+        shutil.rmtree(overlays_root, ignore_errors=True)
 
 
 def hydrate_imdb(
@@ -494,6 +690,8 @@ def hydrate_imdb(
     force: bool,
     dry_run: bool,
     reuse_pgdata: bool = False,
+    baseline_workers: int = 1,
+    cores_per_worker: int = 4,
 ) -> HydratedManifest | None:
     """Execute the full idempotent IMDb hydration, verification, and manifest generation."""
     data_dir = data_dir.resolve()
@@ -736,10 +934,13 @@ def hydrate_imdb(
         )
 
         all_queries = [*job_queries, *ceb_queries]
-        print(
-            f"[baseline] Measuring default_baseline_ms across {len(all_queries)} queries..."
-        )
-        baselines, excluded = _measure_query_baselines(container_name, all_queries)
+        baselines: dict[str, float] = {}
+        excluded: dict[str, str] = {}
+        if baseline_workers <= 1:
+            print(
+                f"[baseline] Measuring default_baseline_ms across {len(all_queries)} queries..."
+            )
+            baselines, excluded = _measure_query_baselines(container_name, all_queries)
 
         _psql_exec(container_name, "CHECKPOINT;")
         print("[postgres] Performing clean shutdown...")
@@ -761,6 +962,15 @@ def hydrate_imdb(
     )
     verify_pg_controldata_clean_shutdown(ctrl.stdout)
     print("[check] pg_controldata confirmed: Database cluster state: shut down")
+
+    if baseline_workers > 1:
+        baselines, excluded = _measure_query_baselines_parallel(
+            pgdata_dir=pgdata_dir,
+            pg_image=pg_image,
+            queries=all_queries,
+            workers=baseline_workers,
+            cores_per_worker=cores_per_worker,
+        )
 
     manifest = build_hydrated_manifest(
         scale="imdb",
@@ -867,6 +1077,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Reuse an already loaded/vacuumed PGDATA directory (verifies row counts and runs baselines).",
     )
+    parser.add_argument(
+        "--baseline-workers",
+        type=int,
+        default=1,
+        help="Number of isolated overlayfs PostgreSQL workers for parallel baseline measurement (default: 1).",
+    )
+    parser.add_argument(
+        "--cores-per-worker",
+        type=int,
+        default=4,
+        help="Physical CPU cores pinned per parallel baseline worker when --baseline-workers > 1 (default: 4).",
+    )
     return parser.parse_args(argv)
 
 
@@ -889,6 +1111,8 @@ def main(argv: list[str] | None = None) -> int:
         force=args.force,
         dry_run=args.dry_run,
         reuse_pgdata=args.reuse_pgdata,
+        baseline_workers=args.baseline_workers,
+        cores_per_worker=args.cores_per_worker,
     )
     return 0
 
