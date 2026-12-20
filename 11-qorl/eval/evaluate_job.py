@@ -354,6 +354,18 @@ def _load_manifest_baselines(data_dir: Path | None) -> dict[str, float]:
     return dict(manifest.default_baseline_ms)
 
 
+def _load_manifest_excluded(data_dir: Path | None) -> set[str]:
+    if data_dir is None:
+        return set()
+    manifest_path = data_dir / ".hydrated_manifest.json"
+    if not manifest_path.exists():
+        return set()
+    manifest = HydratedManifest.model_validate_json(
+        manifest_path.read_text(encoding="utf-8")
+    )
+    return set(manifest.excluded_queries.keys())
+
+
 async def run_calibration(
     *,
     env_url: str,
@@ -369,7 +381,10 @@ async def run_calibration(
     """Fan out N concurrent POST /calibrate/query requests across the target benchmark split."""
     base_url = env_url.rstrip("/")
     headers = _auth_headers(api_token)
-    queries = load_benchmark_split(split, data_dir=data_dir, max_queries=max_queries)
+    excluded = _load_manifest_excluded(data_dir)
+    queries = load_benchmark_split(
+        split, data_dir=data_dir, max_queries=max_queries, excluded_queries=excluded
+    )
 
     async with httpx.AsyncClient(
         base_url=base_url, headers=headers, timeout=600.0
@@ -383,18 +398,32 @@ async def run_calibration(
         pool_size = int(metrics.get("pool_size") or 1)
         workers = concurrency or pool_size
         sem = asyncio.Semaphore(workers)
+        done_count = 0
+        total_queries = len(queries)
 
         async def _calibrate_one(query_id: str) -> dict[str, Any]:
+            nonlocal done_count
             async with sem:
                 resp = await http.post(
                     "/calibrate/query",
                     json={"query_id": query_id, "split": split, "runs": runs},
                 )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"POST /calibrate/query failed for query_id={query_id!r} "
+                        f"(HTTP {resp.status_code}): {resp.text}"
+                    )
                 body = resp.json()
                 stats = compute_noop_fooling_rate(
                     body["default_ms_runs"], tie_band=TIE_BAND
                 )
+                done_count += 1
+                if done_count % 10 == 0 or done_count == total_queries:
+                    print(
+                        f"[calibrate] {done_count}/{total_queries} "
+                        f"(last={query_id}, fooling={stats['fooling_rate']:.3f})",
+                        flush=True,
+                    )
                 return {
                     "query_id": query_id,
                     "worker_id": body.get("worker_id"),
@@ -436,7 +465,10 @@ async def run_job_evaluation(
     scripted: bool,
 ) -> dict[str, Any]:
     """Evaluate an inference endpoint (or scripted smoke agent) on JOB across 1 or K trajectories."""
-    queries = load_benchmark_split(split, data_dir=data_dir, max_queries=max_queries)
+    excluded = _load_manifest_excluded(data_dir)
+    queries = load_benchmark_split(
+        split, data_dir=data_dir, max_queries=max_queries, excluded_queries=excluded
+    )
     baselines = _load_manifest_baselines(data_dir)
     sem = asyncio.Semaphore(max(1, concurrency))
 
