@@ -66,3 +66,5 @@ profiles:
       job_archive: "6a57357a67950dbd507f8a7cebdbed1d0a3806b3de445b8dd20f82f0d4aa7593"
       # https://github.com/learnedsystems/ceb/archive/9eaaadbdeaba6ae48cbf80b39602b483525ddcf7.tar.gz
       ceb_archive: "9468492527e90806b2c80d3f9e89bf1ca5d1cca5bb370c28345adfe41aae1ffa"
+      # https://github.com/RyanMarcus/imdb_pg_dataset/archive/1f39e9aa85ee64249f60bfa59543e8707b228644.tar.gz
+      ceb_queries: "43f4b5984db5b281968a3f548a93cb00cbd8bad7850ce366641592117958754c"

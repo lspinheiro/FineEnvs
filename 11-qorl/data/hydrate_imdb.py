@@ -45,7 +45,11 @@ DEFAULT_CEB_REPO = (
     "https://github.com/learnedsystems/ceb/archive/"
     "9eaaadbdeaba6ae48cbf80b39602b483525ddcf7.tar.gz"
 )
-DEFAULT_CEB_QUERIES_URL = "https://www.dropbox.com/s/4aykbs6c8myeq2y/imdb.tar.gz?dl=1"
+DEFAULT_CEB_QUERIES_URL = (
+    "https://github.com/RyanMarcus/imdb_pg_dataset/archive/"
+    "1f39e9aa85ee64249f60bfa59543e8707b228644.tar.gz"
+)
+DEFAULT_CEB_SUBDIR = "ceb-imdb-3k"
 
 MIN_FREE_DISK_GB = 25.0
 DEFAULT_STATISTICS_TARGET = 100
@@ -277,9 +281,12 @@ def _extract_ceb_queries(
     ceb_archive: Path | None,
     ceb_sql_dir: Path | None,
     data_dir: Path,
+    ceb_subdir: str | None = DEFAULT_CEB_SUBDIR,
 ) -> int:
     """Populate <data-dir>/ceb/ with .sql files from either a SQL directory or CEB archive."""
     out_dir = data_dir / "ceb"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     count = 0
 
@@ -301,8 +308,16 @@ def _extract_ceb_queries(
         shutil.rmtree(staging)
     _safe_extract_tar(ceb_archive, staging)
 
-    for sql_file in sorted(staging.rglob("*.sql")):
-        rel = sql_file.relative_to(staging)
+    search_root = staging
+    if ceb_subdir:
+        matches = sorted(
+            p for p in staging.rglob(ceb_subdir) if p.is_dir() and p.name == ceb_subdir
+        )
+        if matches:
+            search_root = matches[0]
+
+    for sql_file in sorted(search_root.rglob("*.sql")):
+        rel = sql_file.relative_to(search_root)
         # Preserve template parent folder name (e.g. 1a/q1.sql)
         dst = out_dir / rel.parent.name / sql_file.name
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -311,7 +326,7 @@ def _extract_ceb_queries(
 
     if count == 0:
         # CEB workload archives store query dicts with `{"sql": ...}` in .pkl files
-        for pkl_file in sorted(staging.rglob("*.pkl")):
+        for pkl_file in sorted(search_root.rglob("*.pkl")):
             with pkl_file.open("rb") as fh:
                 obj = pickle.load(fh)
             sql_text = obj.get("sql") if isinstance(obj, dict) else None
@@ -469,6 +484,7 @@ def hydrate_imdb(
     ceb_repo_url: str,
     ceb_queries_url: str | None,
     ceb_sql_dir: Path | None,
+    ceb_subdir: str | None = DEFAULT_CEB_SUBDIR,
     pg_image: str,
     min_free_gb: float,
     skip_checksum: bool,
@@ -551,6 +567,7 @@ def hydrate_imdb(
         ceb_archive=ceb_queries_archive or ceb_tgz,
         ceb_sql_dir=ceb_sql_dir,
         data_dir=data_dir,
+        ceb_subdir=ceb_subdir,
     )
     print(f"[queries] Extracted 113 JOB queries and {ceb_count} CEB queries")
 
@@ -799,6 +816,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional local directory of CEB .sql files (skips downloading --ceb-queries-url).",
     )
     parser.add_argument(
+        "--ceb-subdir",
+        default=DEFAULT_CEB_SUBDIR,
+        help=(
+            "Subdirectory inside the CEB queries archive to extract "
+            f"(default: {DEFAULT_CEB_SUBDIR}; pass 'ceb-imdb-13k' for the full 13,646-query set)."
+        ),
+    )
+    parser.add_argument(
         "--pg-image",
         default="qorl-postgres",
         help="Pinned PostgreSQL 16 + pg_hint_plan Docker image tag.",
@@ -839,6 +864,7 @@ def main(argv: list[str] | None = None) -> int:
         ceb_repo_url=args.ceb_repo,
         ceb_queries_url=args.ceb_queries_url or None,
         ceb_sql_dir=args.ceb_sql_dir,
+        ceb_subdir=args.ceb_subdir or None,
         pg_image=args.pg_image,
         min_free_gb=args.min_free_gb,
         skip_checksum=args.skip_checksum,
