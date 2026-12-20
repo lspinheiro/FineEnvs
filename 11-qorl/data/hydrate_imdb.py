@@ -511,6 +511,39 @@ def _read_online_cpus() -> list[int]:
     return cpus
 
 
+def _load_baseline_progress(
+    progress_path: Path, valid_ids: set[str]
+) -> tuple[dict[str, float], dict[str, str]]:
+    if not progress_path.exists():
+        return {}, {}
+    try:
+        raw = json.loads(progress_path.read_text(encoding="utf-8"))
+        baselines = {
+            k: float(v)
+            for k, v in (raw.get("baselines") or {}).items()
+            if k in valid_ids
+        }
+        excluded = {
+            k: str(v)
+            for k, v in (raw.get("excluded") or {}).items()
+            if k in valid_ids and k not in baselines
+        }
+        return baselines, excluded
+    except (OSError, ValueError, TypeError):
+        return {}, {}
+
+
+def _save_baseline_progress(
+    progress_path: Path, baselines: dict[str, float], excluded: dict[str, str]
+) -> None:
+    tmp = progress_path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"baselines": baselines, "excluded": excluded}) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, progress_path)
+
+
 def _measure_query_baselines_parallel(
     *,
     pgdata_dir: Path,
@@ -583,18 +616,29 @@ def _measure_query_baselines_parallel(
             f"measuring {len(queries)} queries..."
         )
 
+        progress_path = data_dir / ".baseline_progress.json"
+        valid_ids = {q.query_id for q in queries}
+        baselines, excluded = _load_baseline_progress(progress_path, valid_ids)
+        already_done = set(baselines.keys()) | set(excluded.keys())
+        remaining = [q for q in queries if q.query_id not in already_done]
+        if already_done:
+            print(
+                f"[baseline] Resuming from {progress_path}: "
+                f"{len(already_done)}/{len(queries)} already measured, "
+                f"{len(remaining)} remaining."
+            )
+
         work_q: queue.Queue[BenchmarkQuery] = queue.Queue()
-        for q in queries:
+        for q in remaining:
             work_q.put(q)
 
-        baselines: dict[str, float] = {}
-        excluded: dict[str, str] = {}
-        done_count = 0
+        done_count = len(already_done)
+        newly_done = 0
         lock = threading.Lock()
         t0 = time.monotonic()
 
         def _worker_loop(cname: str) -> None:
-            nonlocal done_count
+            nonlocal done_count, newly_done
             while True:
                 try:
                     q = work_q.get_nowait()
@@ -610,9 +654,11 @@ def _measure_query_baselines_parallel(
                         elif median_ms is not None:
                             baselines[q.query_id] = median_ms
                         done_count += 1
+                        newly_done += 1
                         if done_count % 50 == 0 or done_count == len(queries):
+                            _save_baseline_progress(progress_path, baselines, excluded)
                             elapsed = max(0.001, time.monotonic() - t0)
-                            rate = done_count / (elapsed / 60.0)
+                            rate = newly_done / (elapsed / 60.0)
                             print(
                                 f"[baseline] Measured {done_count}/{len(queries)} queries "
                                 f"(valid={len(baselines)}, excluded={len(excluded)}, "
@@ -626,6 +672,7 @@ def _measure_query_baselines_parallel(
             for fut in futs:
                 fut.result()
 
+        _save_baseline_progress(progress_path, baselines, excluded)
         return baselines, excluded
     finally:
         for cname in containers:
@@ -955,6 +1002,7 @@ def hydrate_imdb(
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+    (data_dir / ".baseline_progress.json").unlink(missing_ok=True)
 
     print(
         f"[done] Wrote {manifest_path} "

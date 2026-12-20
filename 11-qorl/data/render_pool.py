@@ -224,6 +224,10 @@ def _ensure_xfs_cow_base(data_dir: Path, pgdata_lower: Path) -> Path:
     )
     if not base_dir.exists() or have_stamp != want_stamp:
         print(f"[cow] Syncing frozen PGDATA into XFS CoW base {base_dir}...")
+        # Remove existing worker clones first so old reflinked extents are freed before re-copying base.
+        for old_worker in sorted(cow_root.glob("worker-*")):
+            if old_worker.is_dir():
+                shutil.rmtree(old_worker)
         if base_dir.exists():
             shutil.rmtree(base_dir)
         subprocess.run(["cp", "-a", str(pgdata_lower), str(base_dir)], check=True)
