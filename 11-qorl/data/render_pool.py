@@ -201,7 +201,7 @@ def _ensure_xfs_cow_base(data_dir: Path, pgdata_lower: Path) -> Path:
                     "Install xfsprogs or place data_dir on an XFS/Btrfs filesystem."
                 )
             pg_bytes = _dir_size_bytes(pgdata_lower)
-            img_gb = max(24, int(math.ceil((pg_bytes / (1024**3)) * 1.6)) + 4)
+            img_gb = max(24, math.ceil((pg_bytes / (1024**3)) * 1.6) + 4)
             print(
                 f"[cow] Creating {img_gb} GiB sparse XFS reflink image at {cow_img}..."
             )
@@ -240,7 +240,9 @@ def provision_overlayfs_mounts(
     dry_run: bool = False,
 ) -> list[Path]:
     """Provision per-worker CoW PGDATA directories (XFS reflink clones over frozen PGDATA)."""
-    del tmpfs_size  # Retained for CLI/API compatibility; XFS reflinks need no tmpfs upper.
+    del (
+        tmpfs_size
+    )  # Retained for CLI/API compatibility; XFS reflinks need no tmpfs upper.
     pgdata_lower = (data_dir / "pgdata").resolve()
     if not dry_run and not pgdata_lower.exists():
         raise FileNotFoundError(
@@ -250,8 +252,7 @@ def provision_overlayfs_mounts(
     if dry_run:
         overlays_root = (data_dir / "overlays").resolve()
         return [
-            overlays_root / f"worker-{idx}" / "merged"
-            for idx in range(1, workers + 1)
+            overlays_root / f"worker-{idx}" / "merged" for idx in range(1, workers + 1)
         ]
 
     base_dir = _ensure_xfs_cow_base(data_dir, pgdata_lower)
