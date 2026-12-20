@@ -340,7 +340,13 @@ def _extract_ceb_queries(
 
 
 def _run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=check, text=True, capture_output=True)
+    res = subprocess.run(cmd, check=False, text=True, capture_output=True)
+    if check and res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(
+            f"Command {cmd!r} failed with exit code {res.returncode}: {detail}"
+        )
+    return res
 
 
 def _wait_for_pg_ready(container_name: str, *, timeout_s: int = 90) -> None:
@@ -602,6 +608,7 @@ def hydrate_imdb(
                 "docker",
                 "run",
                 "-d",
+                "--shm-size=4g",
                 "--name",
                 container_name,
                 "-e",
