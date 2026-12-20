@@ -511,13 +511,6 @@ def _read_online_cpus() -> list[int]:
     return cpus
 
 
-def _is_mountpoint(path: Path) -> bool:
-    if not path.exists():
-        return False
-    res = subprocess.run(["mountpoint", "-q", str(path)], check=False)
-    return res.returncode == 0
-
-
 def _measure_query_baselines_parallel(
     *,
     pgdata_dir: Path,
@@ -527,11 +520,12 @@ def _measure_query_baselines_parallel(
     cores_per_worker: int = 4,
     timeout_ms: int = BASELINE_TIMEOUT_MS,
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """Measure baselines in parallel across N isolated overlayfs + cpuset PostgreSQL workers."""
-    vmtouch = shutil.which("vmtouch")
-    if vmtouch:
-        print(f"[baseline] Pre-warming OS page cache for {pgdata_dir} via vmtouch...")
-        _run_cmd([vmtouch, "-t", "-q", str(pgdata_dir)])
+    """Measure baselines in parallel across N isolated XFS-reflink + cpuset PostgreSQL workers."""
+    data_dir = pgdata_dir.parent
+    data_scripts_dir = str(Path(__file__).resolve().parent)
+    if data_scripts_dir not in sys.path:
+        sys.path.insert(0, data_scripts_dir)
+    from render_pool import provision_overlayfs_mounts, unmount_overlayfs_mounts
 
     online_cpus = _read_online_cpus()
     os_reserve = 4 if len(online_cpus) >= 4 + workers * cores_per_worker else 0
@@ -541,44 +535,12 @@ def _measure_query_baselines_parallel(
             f"--baseline-workers={workers} x {cores_per_worker} cores; found {len(online_cpus)}."
         )
 
-    overlays_root = pgdata_dir.parent / "baseline_overlays"
-    overlays_root.mkdir(parents=True, exist_ok=True)
     containers: list[str] = []
-    mounted_dirs: list[Path] = []
     pid = os.getpid()
 
     try:
-        for idx in range(1, workers + 1):
-            wdir = overlays_root / f"worker-{idx}"
-            rw = wdir / "rw"
-            merged = wdir / "merged"
-            rw.mkdir(parents=True, exist_ok=True)
-            merged.mkdir(parents=True, exist_ok=True)
-
-            for target in (merged, rw):
-                if _is_mountpoint(target):
-                    _run_cmd(["umount", str(target)])
-
-            _run_cmd(["mount", "-t", "tmpfs", "-o", "size=512m", "tmpfs", str(rw)])
-            mounted_dirs.append(rw)
-            upper = rw / "upper"
-            work = rw / "work"
-            upper.mkdir(parents=True, exist_ok=True)
-            work.mkdir(parents=True, exist_ok=True)
-            opts = f"lowerdir={pgdata_dir},upperdir={upper},workdir={work}"
-            _run_cmd(
-                [
-                    "mount",
-                    "-t",
-                    "overlay",
-                    f"qorl_bl_ov_{idx}",
-                    "-o",
-                    opts,
-                    str(merged),
-                ]
-            )
-            mounted_dirs.append(merged)
-
+        worker_pgdatas = provision_overlayfs_mounts(data_dir, workers, dry_run=False)
+        for idx, worker_pgdata in enumerate(worker_pgdatas, start=1):
             cpu_slice = online_cpus[
                 os_reserve + (idx - 1) * cores_per_worker : os_reserve
                 + idx * cores_per_worker
@@ -598,7 +560,7 @@ def _measure_query_baselines_parallel(
                     "--tmpfs",
                     "/var/lib/postgresql/data/base/pgsql_tmp:rw,size=2g,uid=999,gid=999,mode=0700",
                     "-v",
-                    f"{merged}:/var/lib/postgresql/data:rw",
+                    f"{worker_pgdata}:/var/lib/postgresql/data:rw",
                     pg_image,
                     "postgres",
                     "-c",
@@ -616,7 +578,7 @@ def _measure_query_baselines_parallel(
         for cname in containers:
             _wait_for_pg_ready(cname)
         print(
-            f"[baseline] {workers} isolated overlayfs workers ready "
+            f"[baseline] {workers} isolated CoW workers ready "
             f"({cores_per_worker} CPUs/worker, shared_buffers=1GB); "
             f"measuring {len(queries)} queries..."
         )
@@ -668,10 +630,7 @@ def _measure_query_baselines_parallel(
     finally:
         for cname in containers:
             _run_cmd(["docker", "rm", "-f", cname], check=False)
-        for target in reversed(mounted_dirs):
-            if _is_mountpoint(target):
-                _run_cmd(["umount", str(target)], check=False)
-        shutil.rmtree(overlays_root, ignore_errors=True)
+        unmount_overlayfs_mounts(data_dir, workers)
 
 
 def hydrate_imdb(
@@ -991,6 +950,7 @@ def hydrate_imdb(
             fh.write(manifest.model_dump_json(indent=2) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, manifest_path)
     finally:
         if tmp_path.exists():

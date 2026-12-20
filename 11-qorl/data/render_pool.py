@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import math
 import os
 import shutil
 import subprocess
@@ -140,6 +141,97 @@ def _is_mountpoint(path: Path) -> bool:
     return res.returncode == 0
 
 
+def _supports_reflink(directory: Path) -> bool:
+    """Return True if `directory` resides on a filesystem supporting cp --reflink=always."""
+    probe_src = directory / f".qorl_reflink_src_{os.getpid()}"
+    probe_dst = directory / f".qorl_reflink_dst_{os.getpid()}"
+    try:
+        probe_src.write_bytes(b"qorl")
+        res = subprocess.run(
+            ["cp", "--reflink=always", str(probe_src), str(probe_dst)],
+            check=False,
+            capture_output=True,
+        )
+        return res.returncode == 0
+    finally:
+        probe_src.unlink(missing_ok=True)
+        probe_dst.unlink(missing_ok=True)
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file() and not item.is_symlink():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _pgdata_stamp(pgdata_dir: Path) -> str:
+    pg_ctrl = pgdata_dir / "global" / "pg_control"
+    if pg_ctrl.exists():
+        st = pg_ctrl.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    return f"dir:{pgdata_dir.stat().st_mtime_ns}"
+
+
+def _ensure_xfs_cow_base(data_dir: Path, pgdata_lower: Path) -> Path:
+    """Ensure a reflink-capable XFS base directory exists for CoW PostgreSQL worker clones.
+
+    PostgreSQL opens every relation segment file with O_RDWR even under read-only
+    transactions; Linux overlayfs copies up entire 1 GB segments on open(O_RDWR),
+    which overflows small tmpfs uppers and stalls cold queries. XFS reflinks share
+    all extents at zero copy-up cost until an actual write() syscall occurs.
+    """
+    cow_root = (data_dir / "cow_pool").resolve()
+    cow_root.mkdir(parents=True, exist_ok=True)
+
+    if _supports_reflink(data_dir):
+        return pgdata_lower
+
+    cow_img = (data_dir / "pgdata_cow.xfs").resolve()
+    if not _is_mountpoint(cow_root):
+        if not cow_img.exists():
+            mkfs_xfs = shutil.which("mkfs.xfs")
+            if not mkfs_xfs:
+                raise RuntimeError(
+                    "mkfs.xfs not found and data_dir does not support reflinks. "
+                    "Install xfsprogs or place data_dir on an XFS/Btrfs filesystem."
+                )
+            pg_bytes = _dir_size_bytes(pgdata_lower)
+            img_gb = max(24, int(math.ceil((pg_bytes / (1024**3)) * 1.6)) + 4)
+            print(
+                f"[cow] Creating {img_gb} GiB sparse XFS reflink image at {cow_img}..."
+            )
+            tmp_img = cow_img.with_suffix(".xfs.tmp")
+            tmp_img.unlink(missing_ok=True)
+            subprocess.run(["truncate", "-s", f"{img_gb}G", str(tmp_img)], check=True)
+            subprocess.run(
+                [mkfs_xfs, "-m", "reflink=1", "-f", str(tmp_img)],
+                check=True,
+                capture_output=True,
+            )
+            os.replace(tmp_img, cow_img)
+        subprocess.run(["mount", "-o", "loop", str(cow_img), str(cow_root)], check=True)
+
+    base_dir = cow_root / "base"
+    stamp_file = cow_root / ".base_stamp"
+    want_stamp = _pgdata_stamp(pgdata_lower)
+    have_stamp = (
+        stamp_file.read_text(encoding="utf-8").strip() if stamp_file.exists() else ""
+    )
+    if not base_dir.exists() or have_stamp != want_stamp:
+        print(f"[cow] Syncing frozen PGDATA into XFS CoW base {base_dir}...")
+        if base_dir.exists():
+            shutil.rmtree(base_dir)
+        subprocess.run(["cp", "-a", str(pgdata_lower), str(base_dir)], check=True)
+        stamp_file.write_text(want_stamp + "\n", encoding="utf-8")
+
+    return base_dir
+
+
 def provision_overlayfs_mounts(
     data_dir: Path,
     workers: int,
@@ -147,78 +239,54 @@ def provision_overlayfs_mounts(
     tmpfs_size: str = "1g",
     dry_run: bool = False,
 ) -> list[Path]:
-    """Provision per-worker Linux overlayfs mounts sharing frozen read-only PGDATA lowerdir."""
+    """Provision per-worker CoW PGDATA directories (XFS reflink clones over frozen PGDATA)."""
+    del tmpfs_size  # Retained for CLI/API compatibility; XFS reflinks need no tmpfs upper.
     pgdata_lower = (data_dir / "pgdata").resolve()
     if not dry_run and not pgdata_lower.exists():
         raise FileNotFoundError(
             f"Hydrated frozen PGDATA not found at {pgdata_lower}. Run hydrate_imdb.py first."
         )
 
-    merged_paths: list[Path] = []
-    overlays_root = (data_dir / "overlays").resolve()
+    if dry_run:
+        overlays_root = (data_dir / "overlays").resolve()
+        return [
+            overlays_root / f"worker-{idx}" / "merged"
+            for idx in range(1, workers + 1)
+        ]
+
+    base_dir = _ensure_xfs_cow_base(data_dir, pgdata_lower)
+    cow_root = (data_dir / "cow_pool").resolve()
+    worker_paths: list[Path] = []
 
     for idx in range(1, workers + 1):
-        worker_dir = overlays_root / f"worker-{idx}"
-        rw_tmpfs = worker_dir / "rw"
-        upper = rw_tmpfs / "upper"
-        work = rw_tmpfs / "work"
-        merged = worker_dir / "merged"
-        merged_paths.append(merged)
+        worker_pgdata = cow_root / f"worker-{idx}"
+        if worker_pgdata.exists():
+            shutil.rmtree(worker_pgdata)
+        subprocess.run(
+            ["cp", "-a", "--reflink=always", str(base_dir), str(worker_pgdata)],
+            check=True,
+        )
+        worker_paths.append(worker_pgdata)
 
-        if dry_run:
-            continue
-
-        rw_tmpfs.mkdir(parents=True, exist_ok=True)
-        merged.mkdir(parents=True, exist_ok=True)
-
-        if not _is_mountpoint(rw_tmpfs):
-            subprocess.run(
-                [
-                    "mount",
-                    "-t",
-                    "tmpfs",
-                    "-o",
-                    f"size={tmpfs_size},uid={POSTGRES_UID},gid={POSTGRES_GID},mode=0700",
-                    f"qorl_pg_rw_{idx}",
-                    str(rw_tmpfs),
-                ],
-                check=True,
-            )
-
-        upper.mkdir(parents=True, exist_ok=True)
-        work.mkdir(parents=True, exist_ok=True)
-        os.chmod(upper, 0o700)
-        os.chmod(work, 0o700)
-        if os.geteuid() == 0:
-            os.chown(upper, POSTGRES_UID, POSTGRES_GID)
-            os.chown(work, POSTGRES_UID, POSTGRES_GID)
-
-        if not _is_mountpoint(merged):
-            opts = f"lowerdir={pgdata_lower},upperdir={upper},workdir={work}"
-            subprocess.run(
-                [
-                    "mount",
-                    "-t",
-                    "overlay",
-                    f"qorl_pg_overlay_{idx}",
-                    "-o",
-                    opts,
-                    str(merged),
-                ],
-                check=True,
-            )
-
-    return merged_paths
+    return worker_paths
 
 
 def unmount_overlayfs_mounts(data_dir: Path, workers: int) -> None:
-    """Unmount per-worker overlayfs and tmpfs mounts provisioned by render_pool.py."""
+    """Clean up per-worker CoW clones and unmount any cow_pool or legacy overlayfs mounts."""
     overlays_root = (data_dir / "overlays").resolve()
     for idx in range(1, workers + 1):
         worker_dir = overlays_root / f"worker-{idx}"
         for target in (worker_dir / "merged", worker_dir / "rw"):
             if _is_mountpoint(target):
                 subprocess.run(["umount", str(target)], check=True)
+
+    cow_root = (data_dir / "cow_pool").resolve()
+    if cow_root.exists():
+        for wdir in sorted(cow_root.glob("worker-*")):
+            if wdir.is_dir():
+                shutil.rmtree(wdir, ignore_errors=True)
+        if _is_mountpoint(cow_root):
+            subprocess.run(["umount", str(cow_root)], check=True)
 
 
 def prewarm_page_cache(pgdata_dir: Path) -> str:
@@ -440,8 +508,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if not args.dry_run and not args.skip_prewarm:
-        method = prewarm_page_cache(data_dir / "pgdata")
-        print(f"[prewarm] OS page cache warmed via {method}")
+        cow_base = data_dir / "cow_pool" / "base"
+        prewarm_target = cow_base if cow_base.exists() else (data_dir / "pgdata")
+        method = prewarm_page_cache(prewarm_target)
+        print(f"[prewarm] OS page cache warmed via {method} ({prewarm_target})")
 
     rendered = render_pool_compose(
         data_dir=data_dir,
