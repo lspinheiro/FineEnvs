@@ -436,6 +436,48 @@ async def _fetch_openai_tools(
         return mcp_tools_to_openai(await env.list_tools())
 
 
+def _load_split_checkpoint(
+    checkpoint_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, int], set[str]]:
+    """Load previously completed episodes from an incremental JSONL checkpoint."""
+    accepted: list[dict[str, Any]] = []
+    reject_reasons: dict[str, int] = {}
+    completed_ids: set[str] = set()
+    if not checkpoint_path.exists():
+        return accepted, reject_reasons, completed_ids
+
+    for line in checkpoint_path.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        qid = str(entry.get("query_id") or "")
+        status = str(entry.get("status") or "")
+        if not qid:
+            continue
+        if status == "accepted" and isinstance(entry.get("record"), dict):
+            if qid not in completed_ids:
+                accepted.append(entry["record"])
+                completed_ids.add(qid)
+        elif status == "rejected":
+            reason = str(entry.get("reason") or "rejected")
+            # Do not permanently skip transient rate-limit / infra failures on resume.
+            if not reason.startswith("infra_error:") and qid not in completed_ids:
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                completed_ids.add(qid)
+    return accepted, reject_reasons, completed_ids
+
+
+def _append_checkpoint_entry(checkpoint_path: Path, entry: dict[str, Any]) -> None:
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    with checkpoint_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
 async def _generate_split(
     *,
     split: str,
@@ -448,42 +490,136 @@ async def _generate_split(
     concurrency: int,
     temperature: float,
     max_turns: int,
+    checkpoint_path: Path | None = None,
+    resume: bool = False,
+    target_accepted: int | None = None,
+    strict_balance: bool = False,
+    max_rate_limit_retries: int = 8,
+    max_rollout_time_s: float = 1800.0,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     from client import run_llm_episode
 
-    sem = asyncio.Semaphore(max(1, concurrency))
     accepted: list[dict[str, Any]] = []
     reject_reasons: dict[str, int] = {}
+    completed_ids: set[str] = set()
 
-    async def _run_one(qid: str) -> None:
-        async with sem:
-            ep = await run_llm_episode(
-                env_url=env_url,
-                llm_client=llm_client,
-                model=teacher_model,
-                query_id=qid,
-                split=split,
-                run_id=f"sft-{split}",
-                api_token=api_token,
-                temperature=temperature,
-                max_turns=max_turns,
+    if checkpoint_path is not None:
+        if resume and checkpoint_path.exists():
+            accepted, reject_reasons, completed_ids = _load_split_checkpoint(
+                checkpoint_path
             )
-            cat, info = classify_trajectory(ep)
-            if cat in {"win", "keep_default"}:
-                accepted.append(
-                    build_sft_record(
-                        episode=ep,
-                        category=cat,
-                        info=info,
-                        teacher_model=teacher_model,
-                        tools=tools,
-                    )
+            if completed_ids:
+                cur_stats = compute_dataset_stats(accepted)
+                print(
+                    f"[sft-{split}] Resuming from {checkpoint_path.name}: "
+                    f"done={len(completed_ids)} wins={cur_stats['wins']} "
+                    f"keep_default={cur_stats['keep_default']} "
+                    f"rejects={sum(reject_reasons.values())}",
+                    flush=True,
                 )
-            else:
-                reason = str(info.get("reason") or "rejected")
-                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+        elif not resume and checkpoint_path.exists():
+            checkpoint_path.unlink(missing_ok=True)
 
-    await asyncio.gather(*(_run_one(qid) for qid in query_ids))
+    pending_ids = [qid for qid in query_ids if qid not in completed_ids]
+    work_q: asyncio.Queue[str] = asyncio.Queue()
+    for qid in pending_ids:
+        work_q.put_nowait(qid)
+
+    done_count = len(completed_ids)
+    total_candidates = len(query_ids)
+    stop_event = asyncio.Event()
+    state_lock = asyncio.Lock()
+
+    def _target_reached() -> bool:
+        if target_accepted is None or target_accepted <= 0:
+            return False
+        balanced = balance_sft_dataset(accepted, seed=42, strict=strict_balance)
+        return len(balanced) >= target_accepted
+
+    if _target_reached():
+        stop_event.set()
+
+    async def _worker() -> None:
+        nonlocal done_count
+        while not stop_event.is_set():
+            try:
+                qid = work_q.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                ep = await run_llm_episode(
+                    env_url=env_url,
+                    llm_client=llm_client,
+                    model=teacher_model,
+                    query_id=qid,
+                    split=split,
+                    run_id=f"sft-{split}",
+                    api_token=api_token,
+                    temperature=temperature,
+                    max_turns=max_turns,
+                    max_rollout_time_s=max_rollout_time_s,
+                    max_rate_limit_retries=max_rate_limit_retries,
+                )
+                cat, info = classify_trajectory(ep)
+                async with state_lock:
+                    done_count += 1
+                    if cat in {"win", "keep_default"}:
+                        record = build_sft_record(
+                            episode=ep,
+                            category=cat,
+                            info=info,
+                            teacher_model=teacher_model,
+                            tools=tools,
+                        )
+                        accepted.append(record)
+                        if checkpoint_path is not None:
+                            _append_checkpoint_entry(
+                                checkpoint_path,
+                                {
+                                    "query_id": qid,
+                                    "status": "accepted",
+                                    "record": record,
+                                },
+                            )
+                        outcome_desc = (
+                            f"{cat} {info['speedup']:.2f}x"
+                            if cat == "win"
+                            else "keep_default"
+                        )
+                    else:
+                        reason = str(info.get("reason") or "rejected")
+                        reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                        if checkpoint_path is not None and not reason.startswith(
+                            "infra_error:"
+                        ):
+                            _append_checkpoint_entry(
+                                checkpoint_path,
+                                {
+                                    "query_id": qid,
+                                    "status": "rejected",
+                                    "reason": reason,
+                                },
+                            )
+                        outcome_desc = f"reject({reason[:60]})"
+
+                    wins_now = sum(1 for r in accepted if r["category"] == "win")
+                    kd_now = sum(1 for r in accepted if r["category"] == "keep_default")
+                    target_str = f"/{target_accepted}" if target_accepted else ""
+                    print(
+                        f"[sft-{split}] accepted={len(accepted)}{target_str} "
+                        f"(wins={wins_now}, keep_default={kd_now}, "
+                        f"done={done_count}/{total_candidates}) "
+                        f"last={qid}:{outcome_desc}",
+                        flush=True,
+                    )
+                    if _target_reached():
+                        stop_event.set()
+            finally:
+                work_q.task_done()
+
+    worker_count = min(max(1, concurrency), max(1, len(pending_ids)))
+    if not stop_event.is_set() and pending_ids:
+        await asyncio.gather(*(_worker() for _ in range(worker_count)))
     return accepted, reject_reasons
 
 
@@ -630,6 +766,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Cap excess wins if keep_default fraction falls below 15%.",
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from incremental .<split>_progress.jsonl checkpoints in --output-dir.",
+    )
+    parser.add_argument(
+        "--max-rate-limit-retries",
+        type=int,
+        default=8,
+        help="Max per-turn Retry-After retries on HTTP 429 / transient 5xx (default: 8).",
+    )
+    parser.add_argument(
+        "--max-rollout-time-s",
+        type=float,
+        default=1800.0,
+        help="Per-episode wall-clock cap in seconds (default: 1800).",
+    )
+    parser.add_argument(
         "--push-to-hub",
         default=None,
         help="Optional Hugging Face dataset repo ID to upload train.jsonl, val.jsonl, and README.md.",
@@ -652,8 +805,11 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     tools = await _fetch_openai_tools(args.env_url, api_token=args.api_token or None)
     llm_client = AsyncOpenAI(
-        base_url=args.teacher_base_url, api_key=args.teacher_api_key
+        base_url=args.teacher_base_url,
+        api_key=args.teacher_api_key,
+        max_retries=0,
     )
+    output_dir = args.output_dir.resolve()
 
     if args.pilot:
         pilot_queries = load_benchmark_split(
@@ -674,10 +830,14 @@ async def _async_main(args: argparse.Namespace) -> int:
             concurrency=args.concurrency,
             temperature=args.temperature,
             max_turns=args.max_turns,
+            checkpoint_path=output_dir / ".pilot_progress.jsonl",
+            resume=args.resume,
+            max_rate_limit_retries=args.max_rate_limit_retries,
+            max_rollout_time_s=args.max_rollout_time_s,
         )
         stats = compute_dataset_stats(accepted)
         win_yield = stats["wins"] / max(1, len(pilot_queries))
-        _write_jsonl_atomic(accepted, args.output_dir.resolve() / "pilot.jsonl")
+        _write_jsonl_atomic(accepted, output_dir / "pilot.jsonl")
         print(
             f"[pilot] queries={len(pilot_queries)} wins={stats['wins']} "
             f"keep_default={stats['keep_default']} win_yield={win_yield:.1%} "
@@ -711,6 +871,12 @@ async def _async_main(args: argparse.Namespace) -> int:
         concurrency=args.concurrency,
         temperature=args.temperature,
         max_turns=args.max_turns,
+        checkpoint_path=output_dir / ".train_progress.jsonl",
+        resume=args.resume,
+        target_accepted=args.target_train,
+        strict_balance=args.strict_balance,
+        max_rate_limit_retries=args.max_rate_limit_retries,
+        max_rollout_time_s=args.max_rollout_time_s,
     )
     raw_val, val_rejects = await _generate_split(
         split=args.val_split,
@@ -723,6 +889,12 @@ async def _async_main(args: argparse.Namespace) -> int:
         concurrency=args.concurrency,
         temperature=args.temperature,
         max_turns=args.max_turns,
+        checkpoint_path=output_dir / ".val_progress.jsonl",
+        resume=args.resume,
+        target_accepted=args.target_val,
+        strict_balance=args.strict_balance,
+        max_rate_limit_retries=args.max_rate_limit_retries,
+        max_rollout_time_s=args.max_rollout_time_s,
     )
 
     train_records = balance_sft_dataset(
@@ -732,7 +904,6 @@ async def _async_main(args: argparse.Namespace) -> int:
         raw_val, seed=args.seed, strict=args.strict_balance
     )
 
-    output_dir = args.output_dir.resolve()
     _write_jsonl_atomic(train_records, output_dir / "train.jsonl")
     _write_jsonl_atomic(val_records, output_dir / "val.jsonl")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import sys
 import time
 from collections.abc import Sequence
@@ -14,7 +15,14 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
-from openai import AsyncOpenAI, BadRequestError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    BadRequestError,
+    InternalServerError,
+    RateLimitError,
+)
 
 from openenv.core.env_server.mcp_types import CallToolAction, CallToolObservation
 from openenv.core.mcp_client import MCPToolClient
@@ -28,6 +36,55 @@ from core import SHARED_SYSTEM_PROMPT, TRUNCATION_PENALTY  # noqa: E402
 DEFAULT_MESSAGE_TIMEOUT_S = 210.0
 DEFAULT_MAX_TURNS = 15
 DEFAULT_MAX_ROLLOUT_TIME_S = 1200.0
+DEFAULT_MAX_RATE_LIMIT_RETRIES = 8
+
+
+def _parse_retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw_ms = headers.get("retry-after-ms") or headers.get("x-ms-retry-after-ms")
+    if raw_ms is not None:
+        try:
+            return max(0.5, float(raw_ms) / 1000.0)
+        except ValueError:
+            pass
+    raw_s = headers.get("retry-after")
+    if raw_s is not None:
+        try:
+            return max(0.5, float(raw_s))
+        except ValueError:
+            pass
+    return None
+
+
+async def _create_completion_with_retry(
+    llm_client: AsyncOpenAI,
+    req_kwargs: dict[str, Any],
+    *,
+    max_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+) -> Any:
+    """Call `chat.completions.create` with 429/5xx Retry-After backoff."""
+    attempt = 0
+    while True:
+        try:
+            return await llm_client.chat.completions.create(**req_kwargs)
+        except (
+            RateLimitError,
+            APITimeoutError,
+            APIConnectionError,
+            InternalServerError,
+        ) as exc:
+            if attempt >= max(0, max_retries):
+                raise
+            retry_after = _parse_retry_after_seconds(exc)
+            if retry_after is not None:
+                delay = min(90.0, retry_after) + random.uniform(0.5, 2.5)
+            else:
+                delay = min(75.0, 5.0 * (2**attempt)) + random.uniform(0.5, 3.0)
+            attempt += 1
+            await asyncio.sleep(delay)
 
 
 @dataclass
@@ -246,6 +303,7 @@ async def run_llm_episode(
     max_turns: int = DEFAULT_MAX_TURNS,
     message_timeout_s: float = DEFAULT_MESSAGE_TIMEOUT_S,
     max_rollout_time_s: float = DEFAULT_MAX_ROLLOUT_TIME_S,
+    max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
 ) -> EpisodeResult:
     """Run one multi-turn QORL episode driven by an OpenAI-compatible AsyncOpenAI client."""
     ep_id = episode_id or str(uuid4())
@@ -310,7 +368,11 @@ async def run_llm_episode(
                     req_kwargs["extra_body"] = dict(extra_body)
 
                 try:
-                    completion = await llm_client.chat.completions.create(**req_kwargs)
+                    completion = await _create_completion_with_retry(
+                        llm_client,
+                        req_kwargs,
+                        max_retries=max_rate_limit_retries,
+                    )
                 except BadRequestError as exc:
                     # e.g., --session-fit-max-seq-len HTTP 400 -> policy truncation penalty
                     final_reward = TRUNCATION_PENALTY
