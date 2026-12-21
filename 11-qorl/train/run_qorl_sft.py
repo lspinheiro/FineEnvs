@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 import json
 import math
 import os
@@ -512,6 +513,118 @@ def _tokenize_split(
     return tokenized
 
 
+def _accepted_config_fields(config_cls: Any) -> set[str] | None:
+    """Return known field/parameter names for a TRL/Transformers config class, or None if open (**kwargs)."""
+    dc_fields = getattr(config_cls, "__dataclass_fields__", None)
+    if isinstance(dc_fields, dict) and dc_fields:
+        return set(dc_fields.keys())
+    try:
+        sig = inspect.signature(config_cls.__init__)
+    except (TypeError, ValueError):
+        return None
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return None
+    return {name for name in params if name != "self"}
+
+
+def build_sft_config_kwargs(
+    config_cls: Any,
+    *,
+    output_dir: Path,
+    epochs: float,
+    micro_batch_size: int,
+    grad_accum: int,
+    learning_rate: float,
+    warmup_ratio: float,
+    weight_decay: float,
+    max_length: int,
+    has_val: bool,
+    seed: int,
+    sft_track_kwargs: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build version-compatible SFTConfig kwargs for both Transformers v4 and v5+."""
+    accepted = _accepted_config_fields(config_cls)
+    extra_env: dict[str, str] = {}
+    track_kwargs = dict(sft_track_kwargs)
+
+    # Transformers v5 removed TrainingArguments.logging_dir in favor of TENSORBOARD_LOGGING_DIR.
+    if (
+        "logging_dir" in track_kwargs
+        and accepted is not None
+        and "logging_dir" not in accepted
+    ):
+        extra_env["TENSORBOARD_LOGGING_DIR"] = str(track_kwargs.pop("logging_dir"))
+
+    kwargs: dict[str, Any] = {
+        "output_dir": str(output_dir),
+        "num_train_epochs": epochs,
+        "per_device_train_batch_size": micro_batch_size,
+        "per_device_eval_batch_size": 1,
+        "gradient_accumulation_steps": grad_accum,
+        "learning_rate": learning_rate,
+        "lr_scheduler_type": "cosine",
+        "weight_decay": weight_decay,
+        "optim": "adamw_torch",
+        "bf16": True,
+        "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False},
+        "max_length": max_length,
+        "assistant_only_loss": False,
+        "logging_steps": 1,
+        "save_strategy": "no",
+        "eval_strategy": "epoch" if has_val else "no",
+        "seed": seed,
+        **track_kwargs,
+    }
+
+    # Transformers v5 removed warmup_ratio; warmup_steps accepts floats in [0, 1) as a ratio.
+    if accepted is None or "warmup_ratio" in accepted:
+        kwargs["warmup_ratio"] = warmup_ratio
+    else:
+        kwargs["warmup_steps"] = warmup_ratio
+
+    if accepted is None or "dataset_kwargs" in accepted:
+        kwargs["dataset_kwargs"] = {"skip_prepare_dataset": True}
+    if accepted is None or "remove_unused_columns" in accepted:
+        kwargs["remove_unused_columns"] = False
+
+    return kwargs, extra_env
+
+
+class PreTokenizedPaddingCollator:
+    """Pad pre-tokenized input_ids, attention_mask, and custom assistant-only labels without overwriting -100."""
+
+    def __init__(self, pad_token_id: int) -> None:
+        self.pad_token_id = int(pad_token_id)
+
+    def __call__(self, features: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        input_ids = [
+            torch.as_tensor(f["input_ids"], dtype=torch.long) for f in features
+        ]
+        attention_mask = [
+            torch.as_tensor(
+                f.get("attention_mask", [1] * len(f["input_ids"])), dtype=torch.long
+            )
+            for f in features
+        ]
+        labels = [torch.as_tensor(f["labels"], dtype=torch.long) for f in features]
+
+        return {
+            "input_ids": torch.nn.utils.rnn.pad_sequence(
+                input_ids, batch_first=True, padding_value=self.pad_token_id
+            ),
+            "attention_mask": torch.nn.utils.rnn.pad_sequence(
+                attention_mask, batch_first=True, padding_value=0
+            ),
+            "labels": torch.nn.utils.rnn.pad_sequence(
+                labels, batch_first=True, padding_value=-100
+            ),
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     template_path = args.chat_template_path.resolve()
@@ -607,34 +720,45 @@ def main(argv: list[str] | None = None) -> int:
 
     train_ds = Dataset.from_list(train_items)
     val_ds = Dataset.from_list(val_items) if val_items else None
-
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True,
+    print(
+        f"[sft] Tokenized {len(train_items)} train and {len(val_items)} val record(s) "
+        f"(max_length={args.max_length})",
+        flush=True,
     )
-    model.config.use_cache = False
 
-    sft_config = SFTConfig(
-        output_dir=str(output_dir),
-        num_train_epochs=args.epochs,
-        per_device_train_batch_size=args.micro_batch_size,
-        per_device_eval_batch_size=1,
-        gradient_accumulation_steps=args.grad_accum,
+    sft_cfg_kwargs, compat_env = build_sft_config_kwargs(
+        SFTConfig,
+        output_dir=output_dir,
+        epochs=args.epochs,
+        micro_batch_size=args.micro_batch_size,
+        grad_accum=args.grad_accum,
         learning_rate=args.learning_rate,
-        lr_scheduler_type="cosine",
         warmup_ratio=args.warmup_ratio,
         weight_decay=args.weight_decay,
-        optim="adamw_torch",
-        bf16=True,
-        gradient_checkpointing=True,
         max_length=args.max_length,
-        assistant_only_loss=False,
-        logging_steps=1,
-        save_strategy="epoch",
-        eval_strategy="epoch" if val_ds is not None else "no",
+        has_val=val_ds is not None,
         seed=args.seed,
-        **sft_track_kwargs,
+        sft_track_kwargs=sft_track_kwargs,
+    )
+    os.environ.update(compat_env)
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    sft_config = SFTConfig(**sft_cfg_kwargs)
+
+    model_kwargs: dict[str, Any] = {"trust_remote_code": True}
+    if "warmup_ratio" in sft_cfg_kwargs:
+        model_kwargs["torch_dtype"] = torch.bfloat16
+    else:
+        model_kwargs["dtype"] = torch.bfloat16
+    model = AutoModelForCausalLM.from_pretrained(args.model, **model_kwargs)
+    model.config.use_cache = False
+
+    pad_id = (
+        tokenizer.pad_token_id
+        if tokenizer.pad_token_id is not None
+        else tokenizer.eos_token_id
+    )
+    collator = PreTokenizedPaddingCollator(
+        pad_token_id=int(pad_id) if pad_id is not None else 0
     )
 
     trainer = SFTTrainer(
@@ -642,27 +766,33 @@ def main(argv: list[str] | None = None) -> int:
         args=sft_config,
         train_dataset=train_ds,
         eval_dataset=val_ds,
+        data_collator=collator,
         processing_class=tokenizer,
+    )
+    print(
+        f"[sft] Starting training (epochs={args.epochs}, trackers={list(trackers) or ['none']})",
+        flush=True,
     )
     trainer.train()
 
     output_dir.mkdir(parents=True, exist_ok=True)
     trainer.save_model(str(output_dir))
-    tokenizer.save_pretrained(str(output_dir))
-    (output_dir / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
-    print(f"[sft] Saved HF-format SFT checkpoint to {output_dir}")
+    if trainer.is_world_process_zero():
+        tokenizer.save_pretrained(str(output_dir))
+        (output_dir / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
+        print(f"[sft] Saved HF-format SFT checkpoint to {output_dir}", flush=True)
 
-    if args.push_to_hub:
-        from huggingface_hub import HfApi
+        if args.push_to_hub:
+            from huggingface_hub import HfApi
 
-        api = HfApi()
-        api.create_repo(repo_id=args.push_to_hub, repo_type="model", exist_ok=True)
-        api.upload_folder(
-            folder_path=str(output_dir),
-            repo_id=args.push_to_hub,
-            repo_type="model",
-        )
-        print(f"[hub] Uploaded SFT HF checkpoint to {args.push_to_hub}")
+            api = HfApi()
+            api.create_repo(repo_id=args.push_to_hub, repo_type="model", exist_ok=True)
+            api.upload_folder(
+                folder_path=str(output_dir),
+                repo_id=args.push_to_hub,
+                repo_type="model",
+            )
+            print(f"[hub] Uploaded SFT HF checkpoint to {args.push_to_hub}", flush=True)
 
     return 0
 

@@ -666,19 +666,84 @@ def test_miles_fixed_template_and_tito_merge_parity(tito_model: str) -> None:
     assert merged_ids == expected_full_ids
 
 
+def test_build_sft_config_kwargs_handles_transformers_v4_and_v5() -> None:
+    """build_sft_config_kwargs maps warmup_ratio/logging_dir cleanly across v4 and v5 SFTConfig."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _V4Config:
+        output_dir: str
+        warmup_ratio: float = 0.0
+        logging_dir: str | None = None
+        dataset_kwargs: dict[str, Any] | None = None
+        remove_unused_columns: bool = True
+
+    @dataclass
+    class _V5Config:
+        output_dir: str
+        warmup_steps: float = 0.0
+        dataset_kwargs: dict[str, Any] | None = None
+        remove_unused_columns: bool = True
+
+    v4_kwargs, v4_env = run_qorl_sft.build_sft_config_kwargs(
+        _V4Config,
+        output_dir=Path("/tmp/sft-v4"),
+        epochs=2,
+        micro_batch_size=1,
+        grad_accum=8,
+        learning_rate=1e-5,
+        warmup_ratio=0.05,
+        weight_decay=0.01,
+        max_length=16384,
+        has_val=True,
+        seed=42,
+        sft_track_kwargs={"report_to": "tensorboard", "logging_dir": "/tmp/tb"},
+    )
+    assert v4_kwargs["warmup_ratio"] == pytest.approx(0.05)
+    assert "warmup_steps" not in v4_kwargs
+    assert v4_kwargs["logging_dir"] == "/tmp/tb"
+    assert v4_kwargs["save_strategy"] == "no"
+    assert v4_kwargs["dataset_kwargs"] == {"skip_prepare_dataset": True}
+    assert v4_env == {}
+
+    v5_kwargs, v5_env = run_qorl_sft.build_sft_config_kwargs(
+        _V5Config,
+        output_dir=Path("/tmp/sft-v5"),
+        epochs=2,
+        micro_batch_size=1,
+        grad_accum=8,
+        learning_rate=1e-5,
+        warmup_ratio=0.05,
+        weight_decay=0.01,
+        max_length=16384,
+        has_val=False,
+        seed=42,
+        sft_track_kwargs={"report_to": "tensorboard", "logging_dir": "/tmp/tb"},
+    )
+    assert "warmup_ratio" not in v5_kwargs
+    assert v5_kwargs["warmup_steps"] == pytest.approx(0.05)
+    assert "logging_dir" not in v5_kwargs
+    assert v5_env == {"TENSORBOARD_LOGGING_DIR": "/tmp/tb"}
+    assert v5_kwargs["eval_strategy"] == "no"
+
+
 def test_trl_sft_config_accepts_pretokenized_contract() -> None:
     """Verify TRL SFTConfig accepts assistant_only_loss=False when trl is installed."""
     trl = pytest.importorskip("trl")
-    cfg = trl.SFTConfig(
-        output_dir="/tmp/qorl-sft-test",
-        max_length=run_qorl_sft.DEFAULT_MAX_LENGTH,
-        assistant_only_loss=False,
-        per_device_train_batch_size=run_qorl_sft.DEFAULT_MICRO_BATCH_SIZE,
-        gradient_accumulation_steps=run_qorl_sft.DEFAULT_GRAD_ACCUM,
+    kwargs, _ = run_qorl_sft.build_sft_config_kwargs(
+        trl.SFTConfig,
+        output_dir=Path("/tmp/qorl-sft-test"),
+        epochs=run_qorl_sft.DEFAULT_EPOCHS,
+        micro_batch_size=run_qorl_sft.DEFAULT_MICRO_BATCH_SIZE,
+        grad_accum=run_qorl_sft.DEFAULT_GRAD_ACCUM,
         learning_rate=run_qorl_sft.DEFAULT_LEARNING_RATE,
         warmup_ratio=run_qorl_sft.DEFAULT_WARMUP_RATIO,
         weight_decay=run_qorl_sft.DEFAULT_WEIGHT_DECAY,
-        num_train_epochs=run_qorl_sft.DEFAULT_EPOCHS,
+        max_length=run_qorl_sft.DEFAULT_MAX_LENGTH,
+        has_val=False,
+        seed=42,
+        sft_track_kwargs={"report_to": "none"},
     )
+    cfg = trl.SFTConfig(**kwargs)
     assert cfg.assistant_only_loss is False
     assert cfg.max_length == 16384
