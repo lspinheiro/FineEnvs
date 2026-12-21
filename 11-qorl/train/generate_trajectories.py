@@ -471,6 +471,43 @@ def _load_split_checkpoint(
     return accepted, reject_reasons, completed_ids
 
 
+def _template_key(query_id: str) -> str:
+    return query_id.split("_", 1)[0] if "_" in query_id else query_id
+
+
+def _stratified_interleave_ids(
+    pending_ids: Sequence[str],
+    existing_accepted: Sequence[dict[str, Any]],
+    *,
+    seed: int = 42,
+) -> list[str]:
+    """Order pending query IDs round-robin across templates, balancing existing accepted counts."""
+    buckets: dict[str, list[str]] = {}
+    for qid in pending_ids:
+        buckets.setdefault(_template_key(qid), []).append(qid)
+    rng = random.Random(seed)
+    for tmpl in sorted(buckets):
+        rng.shuffle(buckets[tmpl])
+
+    counts: dict[str, int] = {tmpl: 0 for tmpl in buckets}
+    for rec in existing_accepted:
+        tmpl = _template_key(str(rec.get("query_id") or ""))
+        if tmpl in counts:
+            counts[tmpl] += 1
+
+    ordered: list[str] = []
+    active_templates = sorted(buckets.keys())
+    while active_templates:
+        # Pick the template with fewest scheduled/accepted items so early-stopping stays uniform.
+        active_templates.sort(key=lambda t: (counts[t], t))
+        chosen = active_templates[0]
+        ordered.append(buckets[chosen].pop())
+        counts[chosen] += 1
+        if not buckets[chosen]:
+            active_templates.pop(0)
+    return ordered
+
+
 def _append_checkpoint_entry(checkpoint_path: Path, entry: dict[str, Any]) -> None:
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     with checkpoint_path.open("a", encoding="utf-8") as fh:
@@ -494,6 +531,7 @@ async def _generate_split(
     resume: bool = False,
     target_accepted: int | None = None,
     strict_balance: bool = False,
+    seed: int = 42,
     max_rate_limit_retries: int = 8,
     max_rollout_time_s: float = 1800.0,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -520,7 +558,11 @@ async def _generate_split(
         elif not resume and checkpoint_path.exists():
             checkpoint_path.unlink(missing_ok=True)
 
-    pending_ids = [qid for qid in query_ids if qid not in completed_ids]
+    pending_ids = _stratified_interleave_ids(
+        [qid for qid in query_ids if qid not in completed_ids],
+        accepted,
+        seed=seed,
+    )
     work_q: asyncio.Queue[str] = asyncio.Queue()
     for qid in pending_ids:
         work_q.put_nowait(qid)
@@ -832,6 +874,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             max_turns=args.max_turns,
             checkpoint_path=output_dir / ".pilot_progress.jsonl",
             resume=args.resume,
+            seed=args.seed,
             max_rate_limit_retries=args.max_rate_limit_retries,
             max_rollout_time_s=args.max_rollout_time_s,
         )
@@ -875,6 +918,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         resume=args.resume,
         target_accepted=args.target_train,
         strict_balance=args.strict_balance,
+        seed=args.seed,
         max_rate_limit_retries=args.max_rate_limit_retries,
         max_rollout_time_s=args.max_rollout_time_s,
     )
@@ -893,6 +937,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         resume=args.resume,
         target_accepted=args.target_val,
         strict_balance=args.strict_balance,
+        seed=args.seed,
         max_rate_limit_retries=args.max_rate_limit_retries,
         max_rollout_time_s=args.max_rollout_time_s,
     )
