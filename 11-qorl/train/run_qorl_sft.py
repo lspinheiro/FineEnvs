@@ -573,7 +573,7 @@ def build_sft_config_kwargs(
         "assistant_only_loss": False,
         "logging_steps": 1,
         "save_strategy": "no",
-        "eval_strategy": "epoch" if has_val else "no",
+        "eval_strategy": "no",
         "seed": seed,
         **track_kwargs,
     }
@@ -782,17 +782,34 @@ def main(argv: list[str] | None = None) -> int:
         (output_dir / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
         print(f"[sft] Saved HF-format SFT checkpoint to {output_dir}", flush=True)
 
-        if args.push_to_hub:
-            from huggingface_hub import HfApi
+    if val_ds is not None:
+        # Run final validation once after saving weights, with Hub kernels disabled so
+        # eval() never triggers extra Hub API calls (avoids 429 rate-limit failures).
+        try:
+            unwrapped = trainer.accelerator.unwrap_model(trainer.model)
+            if hasattr(unwrapped, "set_use_kernels"):
+                unwrapped.set_use_kernels(False)
+            metrics = trainer.evaluate()
+            if trainer.is_world_process_zero():
+                print(f"[sft] Final validation metrics: {metrics}", flush=True)
+        except Exception as exc:
+            if trainer.is_world_process_zero():
+                print(
+                    f"[sft] Warning: final validation failed ({exc}); checkpoint is saved.",
+                    flush=True,
+                )
 
-            api = HfApi()
-            api.create_repo(repo_id=args.push_to_hub, repo_type="model", exist_ok=True)
-            api.upload_folder(
-                folder_path=str(output_dir),
-                repo_id=args.push_to_hub,
-                repo_type="model",
-            )
-            print(f"[hub] Uploaded SFT HF checkpoint to {args.push_to_hub}", flush=True)
+    if trainer.is_world_process_zero() and args.push_to_hub:
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+        api.create_repo(repo_id=args.push_to_hub, repo_type="model", exist_ok=True)
+        api.upload_folder(
+            folder_path=str(output_dir),
+            repo_id=args.push_to_hub,
+            repo_type="model",
+        )
+        print(f"[hub] Uploaded SFT HF checkpoint to {args.push_to_hub}", flush=True)
 
     return 0
 
