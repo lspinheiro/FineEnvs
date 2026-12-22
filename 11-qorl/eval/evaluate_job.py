@@ -487,8 +487,13 @@ async def run_job_evaluation(
         llm_client = AsyncOpenAI(api_key=resolved_key, base_url=base_url or None)
 
     per_query: dict[str, list[EpisodeEvalSummary]] = {q.query_id: [] for q in queries}
+    total_episodes = len(queries) * trajectories
+    done_episodes = 0
+    wins_so_far = 0
+    errors_so_far = 0
 
     async def _eval_one(query_id: str, traj_idx: int) -> EpisodeEvalSummary:
+        nonlocal done_episodes, wins_so_far, errors_so_far
         async with sem:
             if scripted:
                 ep = await run_scripted_episode(
@@ -512,11 +517,28 @@ async def run_job_evaluation(
                     max_tokens=max_tokens,
                     max_turns=max_turns,
                 )
-            return extract_episode_eval_metrics(
+            summary = extract_episode_eval_metrics(
                 ep,
                 baseline_default_ms=baselines.get(query_id),
                 trajectory_idx=traj_idx,
             )
+            done_episodes += 1
+            if summary.effective_speedup > WIN_THRESHOLD:
+                wins_so_far += 1
+            if summary.infra_error:
+                errors_so_far += 1
+                print(
+                    f"[eval] infra_error on {query_id}#t{traj_idx}: {summary.infra_error}",
+                    flush=True,
+                )
+            if done_episodes % 10 == 0 or done_episodes == total_episodes:
+                print(
+                    f"[eval] {done_episodes}/{total_episodes} "
+                    f"(last={query_id}#t{traj_idx} reason={summary.terminal_reason} "
+                    f"speedup={summary.effective_speedup:.3f}x wins={wins_so_far} errs={errors_so_far})",
+                    flush=True,
+                )
+            return summary
 
     tasks = [
         _eval_one(q.query_id, traj_idx)
@@ -718,13 +740,18 @@ def _calibration_tracking_scalars(summary: dict[str, Any]) -> dict[str, float]:
         "calibration/p90_fooling_rate": float(summary.get("p90_fooling_rate", 0.0)),
         "calibration/median_cv": float(summary.get("median_cv", 0.0)),
         "calibration/mean_query_median_ms": float(
-            summary.get("mean_query_median_ms", 0.0)
+            summary.get("mean_query_ms", summary.get("mean_query_median_ms", 0.0))
         ),
         "calibration/projected_full_step_min": float(
-            summary.get("projected_full_step_min", 0.0)
+            summary.get(
+                "estimated_step_db_min", summary.get("projected_full_step_min", 0.0)
+            )
         ),
         "calibration/projected_full_gpu_hours": float(
-            summary.get("projected_full_gpu_hours", 0.0)
+            summary.get(
+                "estimated_full_gpu_hours",
+                summary.get("projected_full_gpu_hours", 0.0),
+            )
         ),
         "calibration/passed": 1.0 if summary.get("passed") else 0.0,
     }
@@ -732,29 +759,31 @@ def _calibration_tracking_scalars(summary: dict[str, Any]) -> dict[str, float]:
 
 def _eval_tracking_scalars(report: dict[str, Any]) -> dict[str, float]:
     scalars: dict[str, float] = {}
-    single = report.get("single") or {}
-    for key in (
-        "valid_candidate_rate",
-        "tasks_scored",
-        "geomean_speedup",
-        "total_workload_speedup",
-        "wins",
-        "regressions",
-    ):
-        if key in single and single[key] is not None:
-            scalars[f"eval/single/{key}"] = float(single[key])
-    best = report.get("best_of_k")
-    if isinstance(best, dict):
-        for key in (
-            "valid_candidate_rate",
-            "tasks_scored",
-            "geomean_speedup",
-            "total_workload_speedup",
-            "wins",
-            "regressions",
-        ):
-            if key in best and best[key] is not None:
-                scalars[f"eval/best_of_k/{key}"] = float(best[key])
+
+    def _emit(prefix: str, block: Any) -> None:
+        if not isinstance(block, dict):
+            return
+        key_map = (
+            ("valid_candidate_rate", "valid_candidate_rate"),
+            ("tasks_scored", "tasks_scored"),
+            ("geometric_mean_speedup", "geomean_speedup"),
+            ("geomean_speedup", "geomean_speedup"),
+            ("total_workload_speedup", "total_workload_speedup"),
+            ("wins", "wins"),
+            ("regressions", "regressions"),
+        )
+        for src_key, dst_key in key_map:
+            if src_key in block and block[src_key] is not None:
+                scalars[f"{prefix}/{dst_key}"] = float(block[src_key])
+
+    _emit("eval/single", report.get("single_trajectory") or report.get("single"))
+    best_block = report.get("best_of_k")
+    if best_block is None:
+        for key, val in report.items():
+            if key.startswith("best_of_") and isinstance(val, dict):
+                best_block = val
+                break
+    _emit("eval/best_of_k", best_block)
     return scalars
 
 
