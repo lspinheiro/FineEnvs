@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -625,6 +626,101 @@ class PreTokenizedPaddingCollator:
         }
 
 
+def _read_safetensors_keys(checkpoint_dir: Path) -> set[str]:
+    """Read tensor names from a HF checkpoint's safetensors index or file headers."""
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = data.get("weight_map")
+        if isinstance(weight_map, dict):
+            return set(weight_map.keys())
+    keys: set[str] = set()
+    for st_path in sorted(checkpoint_dir.glob("*.safetensors")):
+        with st_path.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) < 8:
+                continue
+            header_len = struct.unpack("<Q", raw_len)[0]
+            header = json.loads(fh.read(header_len).decode("utf-8"))
+        keys.update(k for k in header if k != "__metadata__")
+    return keys
+
+
+def normalize_qwen35_checkpoint_config(checkpoint_dir: Path) -> bool:
+    """Align Qwen3.5 HF config.json with `model.language_model.*` tensor layout for SGLang and Miles.
+
+    Transformers v5 `AutoModelForCausalLM.save_pretrained()` writes a flat `qwen3_5_text` /
+    `Qwen3_5ForCausalLM` config while reversing its checkpoint conversion mapping back to
+    `model.language_model.*` keys. Both SGLang (`Qwen3_5ForConditionalGeneration`) and Miles
+    (`Qwen3_5Bridge`, registered under `model_type="qwen3_5"`) require the composite `qwen3_5`
+    schema with `text_config` and `language_model_only=True` when vision weights are absent.
+    """
+    cfg_path = checkpoint_dir / "config.json"
+    if not cfg_path.is_file():
+        return False
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        return False
+
+    keys = _read_safetensors_keys(checkpoint_dir)
+    if not keys:
+        return False
+
+    has_lm_prefix = any(k.startswith("model.language_model.") for k in keys)
+    if not has_lm_prefix:
+        return False
+    has_visual = any("visual" in k for k in keys)
+    has_mtp = any(k.startswith("mtp.") for k in keys)
+
+    changed = False
+    is_flat_qwen35_text = "text_config" not in cfg and (
+        cfg.get("model_type") == "qwen3_5_text"
+        or cfg.get("architectures") == ["Qwen3_5ForCausalLM"]
+    )
+    if is_flat_qwen35_text:
+        text_cfg = copy.deepcopy(cfg)
+        text_cfg.pop("architectures", None)
+        text_cfg.pop("transformers_version", None)
+        text_cfg["model_type"] = "qwen3_5_text"
+        text_cfg["use_cache"] = True
+        if not has_mtp:
+            text_cfg.pop("mtp_num_hidden_layers", None)
+            text_cfg.pop("mtp_use_dedicated_embeddings", None)
+        normalized: dict[str, Any] = {
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "language_model_only": not has_visual,
+            "tie_word_embeddings": bool(text_cfg.get("tie_word_embeddings", True)),
+            "text_config": text_cfg,
+        }
+        for outer_key in ("eos_token_id", "pad_token_id", "transformers_version"):
+            if outer_key in cfg:
+                normalized[outer_key] = cfg[outer_key]
+        cfg = normalized
+        changed = True
+    elif cfg.get("model_type") == "qwen3_5" and isinstance(
+        cfg.get("text_config"), dict
+    ):
+        text_cfg = cfg["text_config"]
+        if not has_visual and cfg.get("language_model_only") is not True:
+            cfg["language_model_only"] = True
+            changed = True
+        if text_cfg.get("use_cache") is False:
+            text_cfg["use_cache"] = True
+            changed = True
+        if not has_mtp:
+            for mtp_key in ("mtp_num_hidden_layers", "mtp_use_dedicated_embeddings"):
+                if mtp_key in text_cfg:
+                    text_cfg.pop(mtp_key, None)
+                    changed = True
+
+    if changed:
+        cfg_path.write_text(
+            json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    return changed
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     template_path = args.chat_template_path.resolve()
@@ -778,6 +874,12 @@ def main(argv: list[str] | None = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     trainer.save_model(str(output_dir))
     if trainer.is_world_process_zero():
+        if normalize_qwen35_checkpoint_config(output_dir):
+            print(
+                "[sft] Normalized Qwen3.5 config.json to composite qwen3_5 "
+                "(Qwen3_5ForConditionalGeneration, language_model_only=True).",
+                flush=True,
+            )
         tokenizer.save_pretrained(str(output_dir))
         (output_dir / "chat_template.jinja").write_text(chat_template, encoding="utf-8")
         print(f"[sft] Saved HF-format SFT checkpoint to {output_dir}", flush=True)

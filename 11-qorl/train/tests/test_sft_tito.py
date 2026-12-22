@@ -747,3 +747,57 @@ def test_trl_sft_config_accepts_pretokenized_contract() -> None:
     cfg = trl.SFTConfig(**kwargs)
     assert cfg.assistant_only_loss is False
     assert cfg.max_length == 16384
+
+
+def test_normalize_qwen35_checkpoint_config_wraps_flat_text_config(
+    tmp_path: Path,
+) -> None:
+    """Flat qwen3_5_text config + model.language_model.* weights must normalize to qwen3_5."""
+    import struct
+
+    ckpt = tmp_path / "sft_ckpt"
+    ckpt.mkdir()
+    flat_cfg = {
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "hidden_size": 2560,
+        "num_hidden_layers": 32,
+        "tie_word_embeddings": True,
+        "use_cache": False,
+        "eos_token_id": 248046,
+        "pad_token_id": 248044,
+        "mtp_num_hidden_layers": 1,
+        "mtp_use_dedicated_embeddings": False,
+        "transformers_version": "5.27.1",
+    }
+    (ckpt / "config.json").write_text(json.dumps(flat_cfg), encoding="utf-8")
+    header = json.dumps(
+        {
+            "model.language_model.embed_tokens.weight": {
+                "dtype": "BF16",
+                "shape": [1, 1],
+                "data_offsets": [0, 2],
+            },
+            "model.language_model.norm.weight": {
+                "dtype": "BF16",
+                "shape": [1],
+                "data_offsets": [2, 4],
+            },
+        }
+    ).encode("utf-8")
+    (ckpt / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(header)) + header + b"\x00\x00\x00\x00"
+    )
+
+    assert run_qorl_sft.normalize_qwen35_checkpoint_config(ckpt) is True
+    updated = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    assert updated["architectures"] == ["Qwen3_5ForConditionalGeneration"]
+    assert updated["model_type"] == "qwen3_5"
+    assert updated["language_model_only"] is True
+    assert updated["tie_word_embeddings"] is True
+    assert updated["text_config"]["model_type"] == "qwen3_5_text"
+    assert updated["text_config"]["use_cache"] is True
+    assert "mtp_num_hidden_layers" not in updated["text_config"]
+    assert "architectures" not in updated["text_config"]
+    # Second call is idempotent
+    assert run_qorl_sft.normalize_qwen35_checkpoint_config(ckpt) is False
