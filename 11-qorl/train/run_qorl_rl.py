@@ -181,7 +181,10 @@ def build_train_args(
     num_rollout = (
         num_rollout_override if num_rollout_override is not None else preset.num_rollout
     )
-    resolved_load = load_checkpoint or torch_dist_checkpoint
+    # Fresh runs point `--load` at `save_dir` (empty) so Miles initializes weights from
+    # `--ref-load` with `finetune=True` and `start_rollout_id=0` instead of trying to
+    # resume rollout state from the freshly converted SFT `torch_dist` directory.
+    resolved_load = load_checkpoint or save_dir
 
     args: list[str] = [
         *model_args,
