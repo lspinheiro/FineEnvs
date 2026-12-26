@@ -538,6 +538,8 @@ def main(argv: list[str] | None = None) -> int:
     forwarded_env = {
         key: os.environ[key]
         for key in (
+            "PATH",
+            "VIRTUAL_ENV",
             "SSL_CERT_FILE",
             "REQUESTS_CA_BUNDLE",
             "CURL_CA_BUNDLE",
