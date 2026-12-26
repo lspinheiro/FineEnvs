@@ -535,7 +535,19 @@ def main(argv: list[str] | None = None) -> int:
         megatron_path=megatron_path,
         existing=os.getenv("PYTHONPATH"),
     )
+    forwarded_env = {
+        key: os.environ[key]
+        for key in (
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "HF_HOME",
+            "HF_TOKEN",
+        )
+        if os.environ.get(key)
+    }
     extra_env = {
+        **forwarded_env,
         **build_extra_env_vars(
             openenv_env_url=args.openenv_env_url,
             run_id=run_id,
@@ -592,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
                 str(QORL_ENV_DIR),
                 str(OPENENV_DIR),
             ),
+            job_lifetime="launcher",
         )
         return 0
 
