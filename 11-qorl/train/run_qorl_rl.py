@@ -218,13 +218,22 @@ def _detect_cuda_capability() -> tuple[int, int] | None:
 
 
 _SM80_FA2_SHIM_CODE = """\
-# Disable FlashAttention-4 (CuTe) on pre-Hopper GPUs (SM < 90) so Transformer
-# Engine falls back to FlashAttention-2 (O(N) memory, SM80 forward + backward).
-import sys
+# Hide `flash-attn-4` from `importlib.metadata.version()` on pre-Hopper GPUs
+# (SM < 90) so Transformer Engine's `try: get_pkg_version("flash-attn-4")
+# except PackageNotFoundError:` cleanly skips FA4 CuTe and uses FlashAttention-2
+# (`flash_attn_2_cuda`, O(N) memory, SM80 forward + backward).
+import importlib.metadata as _im
 
-sys.modules["flash_attn.cute"] = None
-sys.modules["flash_attn.cute.interface"] = None
-sys.modules["flash_attn_4"] = None
+_orig_version = _im.version
+
+
+def _version_without_fa4(distribution_name: str) -> str:
+    if distribution_name.lower().replace("_", "-") == "flash-attn-4":
+        raise _im.PackageNotFoundError(distribution_name)
+    return _orig_version(distribution_name)
+
+
+_im.version = _version_without_fa4
 """
 
 
