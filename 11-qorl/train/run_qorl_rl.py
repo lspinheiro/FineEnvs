@@ -256,13 +256,18 @@ def resolve_attention_backend(
     if cap is None or cap[0] >= 9:
         return "flash", {}
 
-    candidates: list[tuple[str, dict[str, str], str]] = [
+    candidates: list[tuple[str, dict[str, str], dict[str, str], str]] = [
         (
             "flash",
             {
                 "NVTE_FLASH_ATTN": "1",
                 "NVTE_FUSED_ATTN": "0",
                 "NVTE_UNFUSED_ATTN": "0",
+                "NVTE_FLASH_ATTN_V2": "1",
+                "NVTE_FLASH_ATTN_V3": "0",
+                "NVTE_FLASH_ATTN_V4": "0",
+            },
+            {
                 "NVTE_FLASH_ATTN_V2": "1",
                 "NVTE_FLASH_ATTN_V3": "0",
                 "NVTE_FLASH_ATTN_V4": "0",
@@ -276,6 +281,7 @@ def resolve_attention_backend(
                 "NVTE_FLASH_ATTN": "0",
                 "NVTE_UNFUSED_ATTN": "0",
             },
+            {},
             "fused (cuDNN SDPA)",
         ),
         (
@@ -285,18 +291,19 @@ def resolve_attention_backend(
                 "NVTE_FUSED_ATTN": "0",
                 "NVTE_FLASH_ATTN": "0",
             },
+            {},
             "unfused (PyTorch fallback)",
         ),
     ]
-    for backend, env_overrides, label in candidates:
-        ok, err = _probe_te_attention(env_overrides)
+    for backend, probe_env, runtime_env, label in candidates:
+        ok, err = _probe_te_attention(probe_env)
         if ok:
             print(
                 f"[attn] Selected Megatron --attention-backend {backend} ({label}) "
                 f"for GPU SM{cap[0]}{cap[1]}",
                 flush=True,
             )
-            return backend, env_overrides
+            return backend, runtime_env
         print(
             f"[attn] Rejected {label} on SM{cap[0]}{cap[1]}: {err}",
             flush=True,
@@ -306,11 +313,7 @@ def resolve_attention_backend(
         f"[attn] Falling back to --attention-backend unfused on SM{cap[0]}{cap[1]}",
         flush=True,
     )
-    return "unfused", {
-        "NVTE_UNFUSED_ATTN": "1",
-        "NVTE_FUSED_ATTN": "0",
-        "NVTE_FLASH_ATTN": "0",
-    }
+    return "unfused", {}
 
 
 def build_train_args(
@@ -716,12 +719,9 @@ def main(argv: list[str] | None = None) -> int:
             "CURL_CA_BUNDLE",
             "HF_HOME",
             "HF_TOKEN",
-            "NVTE_FLASH_ATTN",
             "NVTE_FLASH_ATTN_V2",
             "NVTE_FLASH_ATTN_V3",
             "NVTE_FLASH_ATTN_V4",
-            "NVTE_FUSED_ATTN",
-            "NVTE_UNFUSED_ATTN",
         )
         if os.environ.get(key)
     }

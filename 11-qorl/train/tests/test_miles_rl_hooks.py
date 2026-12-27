@@ -761,6 +761,7 @@ def test_resolve_attention_backend_probes_and_falls_back_on_sm80(
     monkeypatch.setattr(run_qorl_rl, "_probe_te_attention", _fake_probe)
     backend, env = run_qorl_rl.resolve_attention_backend("auto")
     assert backend == "fused"
-    assert env["NVTE_FUSED_ATTN"] == "1"
-    assert env["NVTE_FLASH_ATTN"] == "0"
+    # Never leak NVTE_FLASH_ATTN/FUSED/UNFUSED into Megatron's environment;
+    # Megatron's LanguageModule._set_attention_backend() manages them from --attention-backend.
+    assert env == {}
     assert len(probed) == 2
