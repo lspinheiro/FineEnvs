@@ -490,6 +490,8 @@ def test_run_qorl_rl_flag_contract(
         "--save-hf",
     ):
         assert required in joined, f"Missing required Miles flag: {required}"
+    save_hf_val = args_list[args_list.index("--save-hf") + 1]
+    assert save_hf_val.endswith("step_{rollout_id}"), save_hf_val
 
     # Forbidden flags MUST be omitted
     for forbidden in (

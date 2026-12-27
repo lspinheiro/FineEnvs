@@ -410,6 +410,12 @@ def build_train_args(
     # resume rollout state from the freshly converted SFT `torch_dist` directory.
     resolved_load = load_checkpoint or save_dir
 
+    save_hf_template = (
+        str(save_hf_dir)
+        if "{rollout_id}" in str(save_hf_dir)
+        else str(save_hf_dir / "step_{rollout_id}")
+    )
+
     args: list[str] = [
         *model_args,
         # Checkpoints (immutable post-SFT torch_dist ref + periodic HF export for offline JOB eval)
@@ -422,7 +428,7 @@ def build_train_args(
         "--save",
         str(save_dir),
         "--save-hf",
-        str(save_hf_dir),
+        save_hf_template,
         "--save-interval",
         str(preset.save_interval),
         # Prompt dataset & rollout sizing
