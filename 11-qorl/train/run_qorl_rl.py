@@ -173,6 +173,146 @@ def build_conversion_command(
     return cmd
 
 
+_TE_ATTN_PROBE = """\
+import torch
+from transformer_engine.pytorch import DotProductAttention
+
+dpa = DotProductAttention(
+    num_attention_heads=8,
+    kv_channels=256,
+    num_gqa_groups=2,
+    attention_dropout=0.0,
+    qkv_format="thd",
+    attn_mask_type="padding_causal",
+).cuda()
+q = torch.randn(32, 8, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+k = torch.randn(32, 2, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+v = torch.randn(32, 2, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+cu = torch.tensor([0, 16, 32], device="cuda", dtype=torch.int32)
+out = dpa(
+    q,
+    k,
+    v,
+    qkv_format="thd",
+    cu_seqlens_q=cu,
+    cu_seqlens_kv=cu,
+    max_seqlen_q=16,
+    max_seqlen_kv=16,
+    attn_mask_type="padding_causal",
+)
+out.sum().backward()
+torch.cuda.synchronize()
+"""
+
+
+def _detect_cuda_capability() -> tuple[int, int] | None:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        major, minor = torch.cuda.get_device_capability(0)
+        return int(major), int(minor)
+    except Exception:
+        return None
+
+
+def _probe_te_attention(env_overrides: dict[str, str]) -> tuple[bool, str]:
+    proc_env = {**os.environ, **env_overrides}
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", _TE_ATTN_PROBE],
+            env=proc_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    if res.returncode == 0:
+        return True, ""
+    detail = (res.stderr or res.stdout or "").strip().splitlines()
+    return False, detail[-1] if detail else f"exit code {res.returncode}"
+
+
+def resolve_attention_backend(
+    requested: str = "auto",
+    *,
+    dry_run: bool = False,
+) -> tuple[str, dict[str, str]]:
+    """Pick a Megatron attention backend whose forward+backward works on this GPU.
+
+    On pre-Hopper GPUs (e.g. A100 SM80), Transformer Engine's FlashAttention-4 CuTe
+    path can run forward (`FlashAttentionForwardSm80`) and then crash during backward
+    with `Unsupported compute capability. Supported: 9.x, 10.x, 11.x, 12.x`.
+    """
+    if requested != "auto":
+        return requested, {}
+    if dry_run:
+        return "flash", {}
+
+    cap = _detect_cuda_capability()
+    if cap is None or cap[0] >= 9:
+        return "flash", {}
+
+    candidates: list[tuple[str, dict[str, str], str]] = [
+        (
+            "flash",
+            {
+                "NVTE_FLASH_ATTN": "1",
+                "NVTE_FUSED_ATTN": "0",
+                "NVTE_UNFUSED_ATTN": "0",
+                "NVTE_FLASH_ATTN_V2": "1",
+                "NVTE_FLASH_ATTN_V3": "0",
+                "NVTE_FLASH_ATTN_V4": "0",
+            },
+            "flash (FA2, FA3/FA4 disabled)",
+        ),
+        (
+            "fused",
+            {
+                "NVTE_FUSED_ATTN": "1",
+                "NVTE_FLASH_ATTN": "0",
+                "NVTE_UNFUSED_ATTN": "0",
+            },
+            "fused (cuDNN SDPA)",
+        ),
+        (
+            "unfused",
+            {
+                "NVTE_UNFUSED_ATTN": "1",
+                "NVTE_FUSED_ATTN": "0",
+                "NVTE_FLASH_ATTN": "0",
+            },
+            "unfused (PyTorch fallback)",
+        ),
+    ]
+    for backend, env_overrides, label in candidates:
+        ok, err = _probe_te_attention(env_overrides)
+        if ok:
+            print(
+                f"[attn] Selected Megatron --attention-backend {backend} ({label}) "
+                f"for GPU SM{cap[0]}{cap[1]}",
+                flush=True,
+            )
+            return backend, env_overrides
+        print(
+            f"[attn] Rejected {label} on SM{cap[0]}{cap[1]}: {err}",
+            flush=True,
+        )
+
+    print(
+        f"[attn] Falling back to --attention-backend unfused on SM{cap[0]}{cap[1]}",
+        flush=True,
+    )
+    return "unfused", {
+        "NVTE_UNFUSED_ATTN": "1",
+        "NVTE_FUSED_ATTN": "0",
+        "NVTE_FLASH_ATTN": "0",
+    }
+
+
 def build_train_args(
     *,
     preset: PresetConfig,
@@ -187,6 +327,7 @@ def build_train_args(
     num_rollout_override: int | None = None,
     megatron_to_hf_mode: str | None = None,
     drift_abort_steps: int = 3,
+    attention_backend: str = "flash",
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Build exact Miles `train.py --colocate` CLI arguments per design spec."""
@@ -324,7 +465,7 @@ def build_train_args(
         "--accumulate-allreduce-grads-in-fp32",
         "--attention-softmax-in-fp32",
         "--attention-backend",
-        "flash",
+        attention_backend,
         "--colocate",
         "--actor-num-nodes",
         "1",
@@ -443,6 +584,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Ablation flag acknowledging --checkpoint is a base model rather than SFT warm-start.",
     )
     parser.add_argument(
+        "--attention-backend",
+        choices=("auto", "flash", "fused", "unfused"),
+        default="auto",
+        help=(
+            "Megatron attention backend (`auto` uses `flash` on SM90+ and probes "
+            "FA2 -> cuDNN fused -> unfused on pre-Hopper GPUs such as A100 SM80)."
+        ),
+    )
+    parser.add_argument(
         "--extra-args",
         default="",
         help="Optional additional CLI flags appended verbatim to Miles train.py.",
@@ -529,6 +679,11 @@ def main(argv: list[str] | None = None) -> int:
         *(shlex.split(args.extra_args) if args.extra_args else []),
     ]
 
+    resolved_attn_backend, attn_env = resolve_attention_backend(
+        args.attention_backend,
+        dry_run=args.dry_run,
+    )
+
     train_args = build_train_args(
         preset=preset,
         prompt_data=prompt_data,
@@ -542,6 +697,7 @@ def main(argv: list[str] | None = None) -> int:
         num_rollout_override=args.num_rollout,
         megatron_to_hf_mode=args.megatron_to_hf_mode,
         drift_abort_steps=args.drift_abort_steps,
+        attention_backend=resolved_attn_backend,
         extra_args=combined_extra_args or None,
     )
 
@@ -560,11 +716,18 @@ def main(argv: list[str] | None = None) -> int:
             "CURL_CA_BUNDLE",
             "HF_HOME",
             "HF_TOKEN",
+            "NVTE_FLASH_ATTN",
+            "NVTE_FLASH_ATTN_V2",
+            "NVTE_FLASH_ATTN_V3",
+            "NVTE_FLASH_ATTN_V4",
+            "NVTE_FUSED_ATTN",
+            "NVTE_UNFUSED_ATTN",
         )
         if os.environ.get(key)
     }
     extra_env = {
         **forwarded_env,
+        **attn_env,
         **build_extra_env_vars(
             openenv_env_url=args.openenv_env_url,
             run_id=run_id,

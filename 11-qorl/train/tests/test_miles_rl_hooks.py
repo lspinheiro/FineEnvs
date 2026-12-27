@@ -736,3 +736,31 @@ def test_run_qorl_rl_resume_from_overrides_load_without_duplicating_flag(
     assert args_list.count("--load") == 1
     assert args_list[args_list.index("--load") + 1] == str(resume_td)
     assert args_list[args_list.index("--ref-load") + 1] == str(sft_td)
+
+
+def test_resolve_attention_backend_probes_and_falls_back_on_sm80(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Explicit overrides and SM90+ stay on flash without probing
+    assert run_qorl_rl.resolve_attention_backend("fused") == ("fused", {})
+    assert run_qorl_rl.resolve_attention_backend("auto", dry_run=True) == ("flash", {})
+
+    monkeypatch.setattr(run_qorl_rl, "_detect_cuda_capability", lambda: (9, 0))
+    assert run_qorl_rl.resolve_attention_backend("auto") == ("flash", {})
+
+    # SM80: FA4 backward fails -> falls back to cuDNN fused
+    monkeypatch.setattr(run_qorl_rl, "_detect_cuda_capability", lambda: (8, 0))
+    probed: list[dict[str, str]] = []
+
+    def _fake_probe(env: dict[str, str]) -> tuple[bool, str]:
+        probed.append(env)
+        if env.get("NVTE_FUSED_ATTN") == "1":
+            return True, ""
+        return False, "AssertionError: Unsupported compute capability"
+
+    monkeypatch.setattr(run_qorl_rl, "_probe_te_attention", _fake_probe)
+    backend, env = run_qorl_rl.resolve_attention_backend("auto")
+    assert backend == "fused"
+    assert env["NVTE_FUSED_ATTN"] == "1"
+    assert env["NVTE_FLASH_ATTN"] == "0"
+    assert len(probed) == 2
