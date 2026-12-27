@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import enum
+import os
 import sys
 import types
 from pathlib import Path
@@ -699,6 +700,21 @@ def test_miles_tracking_forwards_env_secrets_and_redacts_dry_run(
     assert redacted["HF_TOKEN"] == "***REDACTED***"
     assert redacted["QORL_API_TOKEN"] == "***REDACTED***"
     assert redacted["QORL_RUN_ID"] == "rl-1"
+
+
+def test_build_pythonpath_excludes_qorl_env_dir_to_avoid_shadowing_openenv(
+    tmp_path: Path,
+) -> None:
+    pp = run_qorl_rl.build_pythonpath(
+        miles_root=tmp_path / "miles",
+        megatron_path=tmp_path / "megatron",
+        existing=f"{run_qorl_rl.QORL_ENV_DIR}{os.pathsep}/extra/path",
+    )
+    entries = pp.split(os.pathsep)
+    assert str(run_qorl_rl.TRAIN_DIR) in entries
+    assert str(run_qorl_rl.OPENENV_DIR) in entries
+    assert str(run_qorl_rl.QORL_ENV_DIR) not in entries
+    assert "/extra/path" in entries
 
 
 def test_run_qorl_rl_resume_from_overrides_load_without_duplicating_flag(

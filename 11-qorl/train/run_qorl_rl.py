@@ -73,18 +73,30 @@ def build_pythonpath(
     megatron_path: Path,
     existing: str | None = None,
 ) -> str:
-    """Assemble PYTHONPATH exposing bare QORL hooks alongside Megatron and Miles."""
+    """Assemble PYTHONPATH exposing bare QORL hooks alongside Megatron and Miles.
+
+    Intentionally excludes `QORL_ENV_DIR` (`11-qorl/envs/qorl`): putting it ahead of
+    `site-packages` causes `11-qorl/envs/qorl/openenv/__init__.py` to shadow the
+    installed `openenv` PyPI package (`openenv.core`). `qorl_agent_function.py` and
+    `client.py` append `QORL_ENV_DIR` to the end of `sys.path` after `site-packages`.
+    """
+    excluded = QORL_ENV_DIR.resolve()
     entries = [
         str(TRAIN_DIR),
-        str(QORL_ENV_DIR),
         str(OPENENV_DIR),
         str(megatron_path.resolve()),
         str(miles_root.resolve()),
     ]
     if existing:
         for item in existing.split(os.pathsep):
-            if item and item not in entries:
-                entries.append(item)
+            if not item or item in entries:
+                continue
+            try:
+                if Path(item).resolve() == excluded:
+                    continue
+            except OSError:
+                pass
+            entries.append(item)
     return os.pathsep.join(entries)
 
 
@@ -606,7 +618,6 @@ def main(argv: list[str] | None = None) -> int:
             extra_env_vars=extra_env,
             extra_python_paths=(
                 str(TRAIN_DIR),
-                str(QORL_ENV_DIR),
                 str(OPENENV_DIR),
             ),
             job_lifetime="launcher",
