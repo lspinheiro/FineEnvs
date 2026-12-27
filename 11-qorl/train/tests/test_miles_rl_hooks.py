@@ -739,28 +739,39 @@ def test_run_qorl_rl_resume_from_overrides_load_without_duplicating_flag(
 
 
 def test_resolve_attention_backend_probes_and_falls_back_on_sm80(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Explicit overrides and SM90+ stay on flash without probing
-    assert run_qorl_rl.resolve_attention_backend("fused") == ("fused", {})
-    assert run_qorl_rl.resolve_attention_backend("auto", dry_run=True) == ("flash", {})
+    assert run_qorl_rl.resolve_attention_backend("fused") == ("fused", (), {})
+    assert run_qorl_rl.resolve_attention_backend("auto", dry_run=True) == (
+        "flash",
+        (),
+        {},
+    )
 
     monkeypatch.setattr(run_qorl_rl, "_detect_cuda_capability", lambda: (9, 0))
-    assert run_qorl_rl.resolve_attention_backend("auto") == ("flash", {})
+    assert run_qorl_rl.resolve_attention_backend("auto") == ("flash", (), {})
 
-    # SM80: FA4 backward fails -> falls back to cuDNN fused
+    # SM80: native NVTE_FLASH_ATTN_V4=0 fails -> FA2 via flash_attn.cute shim succeeds
     monkeypatch.setattr(run_qorl_rl, "_detect_cuda_capability", lambda: (8, 0))
-    probed: list[dict[str, str]] = []
+    probed: list[tuple[dict[str, str], Path | None]] = []
 
-    def _fake_probe(env: dict[str, str]) -> tuple[bool, str]:
-        probed.append(env)
-        if env.get("NVTE_FUSED_ATTN") == "1":
+    def _fake_probe(
+        env: dict[str, str], *, leading_pythonpath: Path | None = None
+    ) -> tuple[bool, str]:
+        probed.append((env, leading_pythonpath))
+        if leading_pythonpath is not None:
             return True, ""
         return False, "AssertionError: Unsupported compute capability"
 
     monkeypatch.setattr(run_qorl_rl, "_probe_te_attention", _fake_probe)
-    backend, env = run_qorl_rl.resolve_attention_backend("auto")
-    assert backend == "fused"
+    backend, extra_paths, env = run_qorl_rl.resolve_attention_backend(
+        "auto", output_dir=tmp_path
+    )
+    assert backend == "flash"
+    assert len(extra_paths) == 1
+    assert (Path(extra_paths[0]) / "sitecustomize.py").is_file()
     # Never leak NVTE_FLASH_ATTN/FUSED/UNFUSED into Megatron's environment;
     # Megatron's LanguageModule._set_attention_backend() manages them from --attention-backend.
     assert env == {}

@@ -217,8 +217,37 @@ def _detect_cuda_capability() -> tuple[int, int] | None:
         return None
 
 
-def _probe_te_attention(env_overrides: dict[str, str]) -> tuple[bool, str]:
+_SM80_FA2_SHIM_CODE = """\
+# Disable FlashAttention-4 (CuTe) on pre-Hopper GPUs (SM < 90) so Transformer
+# Engine falls back to FlashAttention-2 (O(N) memory, SM80 forward + backward).
+import sys
+
+sys.modules["flash_attn.cute"] = None
+sys.modules["flash_attn.cute.interface"] = None
+sys.modules["flash_attn_4"] = None
+"""
+
+
+def _ensure_sm80_fa2_shim(shim_dir: Path) -> Path:
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim_file = shim_dir / "sitecustomize.py"
+    shim_file.write_text(_SM80_FA2_SHIM_CODE, encoding="utf-8")
+    return shim_dir
+
+
+def _probe_te_attention(
+    env_overrides: dict[str, str],
+    *,
+    leading_pythonpath: Path | None = None,
+) -> tuple[bool, str]:
     proc_env = {**os.environ, **env_overrides}
+    if leading_pythonpath is not None:
+        existing_pp = proc_env.get("PYTHONPATH", "")
+        proc_env["PYTHONPATH"] = (
+            f"{leading_pythonpath}{os.pathsep}{existing_pp}"
+            if existing_pp
+            else str(leading_pythonpath)
+        )
     try:
         res = subprocess.run(
             [sys.executable, "-c", _TE_ATTN_PROBE],
@@ -239,24 +268,32 @@ def _probe_te_attention(env_overrides: dict[str, str]) -> tuple[bool, str]:
 def resolve_attention_backend(
     requested: str = "auto",
     *,
+    output_dir: Path | None = None,
     dry_run: bool = False,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[str, tuple[str, ...], dict[str, str]]:
     """Pick a Megatron attention backend whose forward+backward works on this GPU.
 
     On pre-Hopper GPUs (e.g. A100 SM80), Transformer Engine's FlashAttention-4 CuTe
     path can run forward (`FlashAttentionForwardSm80`) and then crash during backward
     with `Unsupported compute capability. Supported: 9.x, 10.x, 11.x, 12.x`.
+    Returns `(backend, extra_python_paths, extra_env_vars)`.
     """
     if requested != "auto":
-        return requested, {}
+        return requested, (), {}
     if dry_run:
-        return "flash", {}
+        return "flash", (), {}
 
     cap = _detect_cuda_capability()
     if cap is None or cap[0] >= 9:
-        return "flash", {}
+        return "flash", (), {}
 
-    candidates: list[tuple[str, dict[str, str], dict[str, str], str]] = [
+    shim_dir = (
+        _ensure_sm80_fa2_shim(output_dir / "_sm80_fa2_shim")
+        if output_dir is not None
+        else None
+    )
+
+    candidates: list[tuple[str, dict[str, str], dict[str, str], Path | None, str]] = [
         (
             "flash",
             {
@@ -272,38 +309,60 @@ def resolve_attention_backend(
                 "NVTE_FLASH_ATTN_V3": "0",
                 "NVTE_FLASH_ATTN_V4": "0",
             },
-            "flash (FA2, FA3/FA4 disabled)",
-        ),
-        (
-            "fused",
-            {
-                "NVTE_FUSED_ATTN": "1",
-                "NVTE_FLASH_ATTN": "0",
-                "NVTE_UNFUSED_ATTN": "0",
-            },
-            {},
-            "fused (cuDNN SDPA)",
-        ),
-        (
-            "unfused",
-            {
-                "NVTE_UNFUSED_ATTN": "1",
-                "NVTE_FUSED_ATTN": "0",
-                "NVTE_FLASH_ATTN": "0",
-            },
-            {},
-            "unfused (PyTorch fallback)",
+            None,
+            "flash (FA2, NVTE_FLASH_ATTN_V4=0)",
         ),
     ]
-    for backend, probe_env, runtime_env, label in candidates:
-        ok, err = _probe_te_attention(probe_env)
+    if shim_dir is not None:
+        candidates.append(
+            (
+                "flash",
+                {
+                    "NVTE_FLASH_ATTN": "1",
+                    "NVTE_FUSED_ATTN": "0",
+                    "NVTE_UNFUSED_ATTN": "0",
+                },
+                {},
+                shim_dir,
+                "flash (FA2 via SM80 flash_attn.cute blocker)",
+            )
+        )
+    candidates.extend(
+        [
+            (
+                "fused",
+                {
+                    "NVTE_FUSED_ATTN": "1",
+                    "NVTE_FLASH_ATTN": "0",
+                    "NVTE_UNFUSED_ATTN": "0",
+                },
+                {},
+                None,
+                "fused (cuDNN SDPA)",
+            ),
+            (
+                "unfused",
+                {
+                    "NVTE_UNFUSED_ATTN": "1",
+                    "NVTE_FUSED_ATTN": "0",
+                    "NVTE_FLASH_ATTN": "0",
+                },
+                {},
+                None,
+                "unfused (PyTorch fallback)",
+            ),
+        ]
+    )
+    for backend, probe_env, runtime_env, lead_path, label in candidates:
+        ok, err = _probe_te_attention(probe_env, leading_pythonpath=lead_path)
         if ok:
             print(
                 f"[attn] Selected Megatron --attention-backend {backend} ({label}) "
                 f"for GPU SM{cap[0]}{cap[1]}",
                 flush=True,
             )
-            return backend, runtime_env
+            extra_paths = (str(lead_path.resolve()),) if lead_path is not None else ()
+            return backend, extra_paths, runtime_env
         print(
             f"[attn] Rejected {label} on SM{cap[0]}{cap[1]}: {err}",
             flush=True,
@@ -313,7 +372,7 @@ def resolve_attention_backend(
         f"[attn] Falling back to --attention-backend unfused on SM{cap[0]}{cap[1]}",
         flush=True,
     )
-    return "unfused", {}
+    return "unfused", (), {}
 
 
 def build_train_args(
@@ -682,8 +741,9 @@ def main(argv: list[str] | None = None) -> int:
         *(shlex.split(args.extra_args) if args.extra_args else []),
     ]
 
-    resolved_attn_backend, attn_env = resolve_attention_backend(
+    resolved_attn_backend, attn_python_paths, attn_env = resolve_attention_backend(
         args.attention_backend,
+        output_dir=output_dir,
         dry_run=args.dry_run,
     )
 
@@ -709,6 +769,8 @@ def main(argv: list[str] | None = None) -> int:
         megatron_path=megatron_path,
         existing=os.getenv("PYTHONPATH"),
     )
+    if attn_python_paths:
+        pythonpath = os.pathsep.join((*attn_python_paths, pythonpath))
     forwarded_env = {
         key: os.environ[key]
         for key in (
@@ -780,6 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             megatron_path=str(megatron_path),
             extra_env_vars=extra_env,
             extra_python_paths=(
+                *attn_python_paths,
                 str(TRAIN_DIR),
                 str(OPENENV_DIR),
             ),
