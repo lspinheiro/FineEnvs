@@ -41,6 +41,7 @@ class PresetConfig:
     num_rollout: int
     lr_warmup_iters: int
     save_interval: int
+    max_rollout_time_s: int = DEFAULT_MAX_ROLLOUT_TIME_S
 
 
 PRESETS: dict[str, PresetConfig] = {
@@ -53,6 +54,7 @@ PRESETS: dict[str, PresetConfig] = {
         num_rollout=150,
         lr_warmup_iters=10,
         save_interval=50,
+        max_rollout_time_s=1200,
     ),
     "full": PresetConfig(
         name="full",
@@ -62,7 +64,8 @@ PRESETS: dict[str, PresetConfig] = {
         global_batch_size=64,
         num_rollout=800,
         lr_warmup_iters=20,
-        save_interval=100,
+        save_interval=50,
+        max_rollout_time_s=1800,
     ),
 }
 
@@ -816,6 +819,7 @@ def main(argv: list[str] | None = None) -> int:
             openenv_env_url=args.openenv_env_url,
             run_id=run_id,
             api_token=args.api_token or None,
+            max_rollout_time_s=preset.max_rollout_time_s,
             drift_abort_steps=args.drift_abort_steps,
         ),
         **tracking_env,
