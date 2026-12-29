@@ -64,7 +64,7 @@ PRESETS: dict[str, PresetConfig] = {
         global_batch_size=64,
         num_rollout=800,
         lr_warmup_iters=20,
-        save_interval=50,
+        save_interval=25,
         max_rollout_time_s=1800,
     ),
 }
@@ -542,6 +542,8 @@ def build_train_args(
         # SGLang serving (TP=1 avoids multi-GPU DeltaNet tool-parsing bug)
         "--rollout-num-gpus-per-engine",
         "1",
+        "--sglang-server-concurrency",
+        str(max((preset.rollout_batch_size * preset.n_samples_per_prompt) // preset.num_gpus, 1)),
         "--sglang-mem-fraction-static",
         "0.70",
         # Synchronous colocated driver layout

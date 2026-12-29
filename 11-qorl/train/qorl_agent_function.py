@@ -221,6 +221,14 @@ async def run(
     )
 
     agent_metrics = _extract_agent_metrics(result)
+    if result.infra_error:
+        LOGGER.warning(
+            "QORL episode infra_error (query=%s episode=%s turns=%d): %s",
+            result.query_id,
+            result.episode_id,
+            len(result.turns),
+            result.infra_error,
+        )
     final_reward = None if result.infra_error else result.reward
 
     # Never write "raw_reward" into Sample.metadata (reserved by Miles internals).
@@ -321,11 +329,34 @@ async def preflight(args: Any) -> None:
             f"QORL preflight failed: db_profile={db_profile!r} requires non-empty manifest_sha256"
         )
 
+    max_concurrent_envs = metrics.get("max_concurrent_envs")
+    if isinstance(max_concurrent_envs, int) and max_concurrent_envs > 0 and args is not None:
+        rollout_bs = int(getattr(args, "rollout_batch_size", 0) or 0)
+        n_samples = int(getattr(args, "n_samples_per_prompt", 0) or 0)
+        step_episodes = rollout_bs * n_samples
+        sglang_conc = int(getattr(args, "sglang_server_concurrency", 0) or 0)
+        num_gpus = int(getattr(args, "actor_num_gpus_per_node", 0) or 0)
+        gpus_per_engine = int(getattr(args, "rollout_num_gpus_per_engine", 1) or 1)
+        num_engines = max(num_gpus // max(gpus_per_engine, 1), 1)
+        effective_conc = (
+            min(step_episodes, sglang_conc * num_engines)
+            if sglang_conc > 0 and step_episodes > 0
+            else step_episodes
+        )
+        if effective_conc > max_concurrent_envs:
+            raise RuntimeError(
+                f"QORL preflight failed: effective rollout concurrency ({effective_conc}) "
+                f"exceeds OpenEnv server max_concurrent_envs ({max_concurrent_envs}). "
+                "Increase QORL_MAX_CONCURRENT_ENVS on the OpenEnv server or lower "
+                "--sglang-server-concurrency."
+            )
+
     LOGGER.info(
-        "QORL preflight OK: url=%s profile=%s pool_size=%d pg=%s pg_hint_plan=%s",
+        "QORL preflight OK: url=%s profile=%s pool_size=%d max_concurrent_envs=%s pg=%s pg_hint_plan=%s",
         env_url,
         db_profile,
         pool_size,
+        max_concurrent_envs,
         metrics.get("pg_version"),
         metrics.get("pg_hint_plan_version"),
     )

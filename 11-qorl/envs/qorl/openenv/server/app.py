@@ -200,7 +200,13 @@ def build_app(
     default_split = "small" if resolved_scale == "small" else "ceb_train"
     configure_runtime(engine, default_split=default_split)
 
-    max_envs = max(4 * engine.pool_size, 8)
+    default_max_envs = max(16 * engine.pool_size, 128)
+    raw_max_envs = os.getenv("QORL_MAX_CONCURRENT_ENVS", "").strip()
+    max_envs = (
+        int(raw_max_envs)
+        if raw_max_envs.isdigit() and int(raw_max_envs) > 0
+        else default_max_envs
+    )
     fastapi_app = create_app(
         functools.partial(QorlEnvironment, engine=engine),
         CallToolAction,
@@ -251,7 +257,9 @@ def build_app(
 
     @fastapi_app.get("/metrics")
     async def get_metrics() -> dict[str, Any]:
-        return engine.get_metrics_payload()
+        payload = engine.get_metrics_payload()
+        payload["max_concurrent_envs"] = max_envs
+        return payload
 
     @fastapi_app.post("/calibrate/query")
     async def post_calibrate_query(req: CalibrateQueryRequest) -> dict[str, Any]:

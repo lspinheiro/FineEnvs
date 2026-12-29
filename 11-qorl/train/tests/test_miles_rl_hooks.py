@@ -486,12 +486,15 @@ def test_run_qorl_rl_flag_contract(
         "--rollout-top-k -1",
         "--length-penalty-coeff 0",
         "--rollout-num-gpus-per-engine 1",
+        "--sglang-server-concurrency",
         "--sglang-mem-fraction-static 0.70",
         "--save-hf",
     ):
         assert required in joined, f"Missing required Miles flag: {required}"
     save_hf_val = args_list[args_list.index("--save-hf") + 1]
     assert save_hf_val.endswith("step_{rollout_id}"), save_hf_val
+    conc_val = int(args_list[args_list.index("--sglang-server-concurrency") + 1])
+    assert conc_val == (preset.rollout_batch_size * preset.n_samples_per_prompt) // preset.num_gpus
 
     # Forbidden flags MUST be omitted
     for forbidden in (
