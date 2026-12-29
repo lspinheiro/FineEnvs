@@ -282,7 +282,6 @@ async def fallback_rm(
 
 async def preflight(args: Any) -> None:
     """Miles sibling `preflight(args)` hook validating OpenEnv `/health` and `/metrics`."""
-    del args
     env_url = os.getenv("OPENENV_ENV_URL", DEFAULT_ENV_URL).rstrip("/")
     api_token = os.getenv("QORL_API_TOKEN") or None
 

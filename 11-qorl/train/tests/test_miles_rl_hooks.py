@@ -355,6 +355,8 @@ def test_agent_function_url_parsing_and_run_wiring(
 def test_agent_function_preflight_and_abort(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
 
+    max_envs_box = {"val": 128}
+
     def _handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, str(request.url)))
         if request.url.path == "/health":
@@ -369,6 +371,7 @@ def test_agent_function_preflight_and_abort(monkeypatch: pytest.MonkeyPatch) -> 
                     "db_profile": "imdb",
                     "manifest_sha256": "deadbeef",
                     "pool_size": 8,
+                    "max_concurrent_envs": max_envs_box["val"],
                 },
             )
         if request.url.path == "/sessions/cancel_all":
@@ -385,8 +388,19 @@ def test_agent_function_preflight_and_abort(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("OPENENV_ENV_URL", "http://cpu-host:8003")
     monkeypatch.setenv("QORL_RUN_ID", "run-abort-test")
 
-    asyncio.run(qorl_agent_function.preflight(SimpleNamespace()))
+    full_args = SimpleNamespace(
+        rollout_batch_size=8,
+        n_samples_per_prompt=8,
+        sglang_server_concurrency=16,
+        actor_num_gpus_per_node=4,
+        rollout_num_gpus_per_engine=1,
+    )
+    asyncio.run(qorl_agent_function.preflight(full_args))
     asyncio.run(qorl_agent_function.abort(SimpleNamespace()))
+
+    max_envs_box["val"] = 32
+    with pytest.raises(RuntimeError, match="exceeds OpenEnv server max_concurrent_envs"):
+        asyncio.run(qorl_agent_function.preflight(full_args))
 
     assert ("GET", "http://cpu-host:8003/health") in calls
     assert ("GET", "http://cpu-host:8003/metrics") in calls
