@@ -56,8 +56,9 @@ RUN apt-get update \
 
 COPY openenv/ /tmp/qorl-openenv/
 RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python --no-cache /tmp/qorl-openenv \
-    && rm -rf /tmp/qorl-openenv
+    && uv pip install --python /app/.venv/bin/python --no-cache /tmp/qorl-openenv "setuptools>=84.1.0" \
+    && rm -rf /tmp/qorl-openenv \
+    && find /app /usr -name 'setuptools-*.dist-info' ! -name 'setuptools-8[4-9]*' ! -name 'setuptools-9*' -exec rm -rf {} + 2>/dev/null || true
 
 COPY core/ /app/core/
 COPY openenv/server/ /app/server/
