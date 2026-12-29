@@ -48,7 +48,11 @@ ENV PYTHONUNBUFFERED=1
 ENV ENABLE_WEB_INTERFACE=false
 ENV PYTHONPATH="/app"
 
-RUN pip install --no-cache-dir uv
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --upgrade "pip>=26.1" "setuptools>=84.1.0" "wheel>=0.46.3" uv \
+    && rm -rf /usr/local/lib/python3.11/ensurepip/_bundled/*.whl
 
 COPY openenv/ /tmp/qorl-openenv/
 RUN uv venv /app/.venv \
