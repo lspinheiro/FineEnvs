@@ -42,6 +42,7 @@ class PresetConfig:
     lr_warmup_iters: int
     save_interval: int
     max_rollout_time_s: int = DEFAULT_MAX_ROLLOUT_TIME_S
+    max_concurrent_rollouts: int = 16
 
 
 PRESETS: dict[str, PresetConfig] = {
@@ -55,6 +56,7 @@ PRESETS: dict[str, PresetConfig] = {
         lr_warmup_iters=10,
         save_interval=50,
         max_rollout_time_s=1200,
+        max_concurrent_rollouts=16,
     ),
     "full": PresetConfig(
         name="full",
@@ -66,6 +68,7 @@ PRESETS: dict[str, PresetConfig] = {
         lr_warmup_iters=20,
         save_interval=25,
         max_rollout_time_s=1800,
+        max_concurrent_rollouts=16,
     ),
 }
 
@@ -539,11 +542,13 @@ def build_train_args(
         "--use-dynamic-batch-size",
         "--max-tokens-per-gpu",
         "9216",
-        # SGLang serving (TP=1 avoids multi-GPU DeltaNet tool-parsing bug)
+        # SGLang serving (TP=1 avoids multi-GPU DeltaNet tool-parsing bug;
+        # cap concurrent rollouts to ~2x DB worker pool so 64-trajectory steps
+        # pipeline cleanly without tripping DB worker lease timeouts)
         "--rollout-num-gpus-per-engine",
         "1",
         "--sglang-server-concurrency",
-        str(max((preset.rollout_batch_size * preset.n_samples_per_prompt) // preset.num_gpus, 1)),
+        str(max(preset.max_concurrent_rollouts // preset.num_gpus, 1)),
         "--sglang-mem-fraction-static",
         "0.70",
         # Synchronous colocated driver layout

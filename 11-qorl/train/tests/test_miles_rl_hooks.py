@@ -508,7 +508,7 @@ def test_run_qorl_rl_flag_contract(
     save_hf_val = args_list[args_list.index("--save-hf") + 1]
     assert save_hf_val.endswith("step_{rollout_id}"), save_hf_val
     conc_val = int(args_list[args_list.index("--sglang-server-concurrency") + 1])
-    assert conc_val == (preset.rollout_batch_size * preset.n_samples_per_prompt) // preset.num_gpus
+    assert conc_val == max(preset.max_concurrent_rollouts // preset.num_gpus, 1)
 
     # Forbidden flags MUST be omitted
     for forbidden in (
