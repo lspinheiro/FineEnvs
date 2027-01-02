@@ -68,7 +68,7 @@ PRESETS: dict[str, PresetConfig] = {
         lr_warmup_iters=20,
         save_interval=25,
         max_rollout_time_s=1800,
-        max_concurrent_rollouts=16,
+        max_concurrent_rollouts=32,
     ),
 }
 
@@ -667,6 +667,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional override for preset --num-rollout.",
     )
     parser.add_argument(
+        "--max-concurrent-rollouts",
+        type=int,
+        default=None,
+        help=(
+            "Optional override for total concurrent rollouts across SGLang engines "
+            "(defaults to preset: 16 for dev, 32 for full to match 16-worker IMDb pool at 2:1)."
+        ),
+    )
+    parser.add_argument(
         "--drift-abort-steps",
         type=int,
         default=3,
@@ -709,6 +718,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     preset = PRESETS[args.preset]
+    if args.max_concurrent_rollouts is not None:
+        if args.max_concurrent_rollouts < 1:
+            raise SystemExit("--max-concurrent-rollouts must be >= 1")
+        preset = dataclasses.replace(
+            preset, max_concurrent_rollouts=args.max_concurrent_rollouts
+        )
     run_id = args.run_id or f"qorl-{preset.name}-{uuid4().hex[:8]}"
 
     checkpoint = args.checkpoint.resolve()
